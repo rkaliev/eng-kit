@@ -147,12 +147,12 @@ None: a plugin release. Existing review records stay valid; `Waived` and `carrie
 **Files:** Modify `hooks/hooks.json` (PreToolUse matcher adds `Agent`) · `lib/hooks.ts` (`HookInput.prompt`, `preToolUse` Agent branch, `userPromptSubmit` waiver, `verifiedAt` in the review gate options) · Create `skills/waive-review/SKILL.md` (`disable-model-invocation: true`) · Test `tests/hooks.test.ts`
 **Interfaces:** Consumes Tasks 1–3
 
-- [ ] Live probe before the tests: a throwaway plugin dir in the scratchpad with a UserPromptSubmit hook that dumps stdin, `claude -p --plugin-dir <it> "/<plugin>:waive-review"` and a typed sentence containing it; record the exact `prompt` value in Progress. Match rule from the result: the trimmed prompt equals `/eng-kit:waive-review` or `/waive-review` (project install)
-- [ ] Write failing hook e2e tests: `Agent reviewer on unverified edits is denied` (state `unverified`, `subagent_type: "eng-kit:reviewer"` → `permissionDecision: "deny"` naming the verify script); same for `"reviewer"` and for `run_in_background: true`; `other agents pass`; `third round asks` (two recorded non-Yes prompts on the branch → `"ask"`); `waive-review prompt records Waived` (UserPromptSubmit with the probed prompt → record for HEAD, `additionalContext` names the SHA); `a mention doesn't waive` (prompt `please run /eng-kit:waive-review`) → no record; `push after rebase carries` (verified state, clean tree → allow)
-- [ ] Run `node --test tests/hooks.test.ts` → FAIL on those
-- [ ] Implement the wiring; the Agent branch loads state, runs `trackTree` + `creditByContent` within `KEY_BUDGET_MS` as `reviewerStop` does, and computes owed commands as `stopGates` does; `verifiedAt` = not `unverified` and `cleanAt(fresh, sha)`
-- [ ] Run `npm test`, `npm run typecheck`, `npm run validate` → PASS
-- [ ] Commit `feat(hooks): check reviewer dispatch and record the user waiver`
+- [x] Live probe before the tests: a throwaway plugin dir in the scratchpad with a UserPromptSubmit hook that dumps stdin, `claude -p --plugin-dir <it> "/<plugin>:waive-review"` and a typed sentence containing it; record the exact `prompt` value in Progress. Match rule from the result: the trimmed prompt equals `/eng-kit:waive-review` or `/waive-review` (project install)
+- [x] Write failing hook e2e tests: `Agent reviewer on unverified edits is denied` (state `unverified`, `subagent_type: "eng-kit:reviewer"` → `permissionDecision: "deny"` naming the verify script); same for `"reviewer"` and for `run_in_background: true`; `other agents pass`; `third round asks` (two recorded non-Yes prompts on the branch → `"ask"`); `waive-review prompt records Waived` (UserPromptSubmit with the probed prompt → record for HEAD, `additionalContext` names the SHA); `a mention doesn't waive` (prompt `please run /eng-kit:waive-review`) → no record; `push after rebase carries` (verified state, clean tree → allow)
+- [x] Run `node --test tests/hooks.test.ts` → FAIL on those
+- [x] Implement the wiring; the Agent branch loads state, runs `trackTree` + `creditByContent` within `KEY_BUDGET_MS` as `reviewerStop` does, and computes owed commands as `stopGates` does; `verifiedAt` = not `unverified` and `cleanAt(fresh, sha)`
+- [x] Run `npm test`, `npm run typecheck`, `npm run validate` → PASS
+- [x] Commit `feat(hooks): check reviewer dispatch and record the user waiver`
 
 ### Task 5: pi wiring
 
@@ -202,3 +202,7 @@ None: a plugin release. Existing review records stay valid; `Waived` and `carrie
 - Ruling: `branchRounds` counts distinct (commit, prompt) pairs from HEAD back to the first commit with a passing record, not distinct prompts — an agent that runs round 1, fixes and round 2 in one user prompt would count one round — cost if wrong: none known; a rebase resets the count (old commits leave the walk), accepted since the threat model is a forgotten review, not an adversarial agent.
 - Refactor: `readRecords` (every raw record) is now shared by `readReviews` and `branchRounds`.
 - Task 3: complete (eng-kit ef7f125..3beb1db; verify --only typecheck and test of both editions → PASS)
+- Probe (claude 2.1.332, `-p`, throwaway plugin with a UserPromptSubmit hook): `prompt` is the text as typed (`/probe:waive-review`, `  /probe:waive-review  `, `please run /probe:waive-review`); a leading blank stops Claude Code from expanding the command. Match rule: `^/(eng-kit:)?waive-review\s*$`.
+- Ruling: the hook e2e fixture sends PreToolUse before PostToolUse for its `npm test` run, as Claude Code does; with PostToolUse alone a commit made outside the hooks is charged to that run and the green never counts — test-fixture realism, not a weaker assertion.
+- Note: the dispatch check reads configured commands only (`detect: false`), as the review gate and the reviewer allowlist do; `"reviewGate": false` turns it off too.
+- Task 4: complete (eng-kit 32963dd..8075c7d; verify --only typecheck and test of src_claude → PASS; npm run validate → passed)
