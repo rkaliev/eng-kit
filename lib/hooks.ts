@@ -11,7 +11,8 @@
  * - Stop: the verify gate, the approval gate (an approved design or plan must be committed) and the working-docs gate
  *   (implemented task files must be deleted), at most one reminder each per user prompt; and the PR feedback gate
  *   (unanswered review items on a GitHub PR this prompt touched), once per new set of open items.
- * - UserPromptSubmit: re-arms the gates for the new prompt.
+ * - PreToolUse on Agent: a kit reviewer doesn't start on unverified edits, and a third round without a Yes asks.
+ * - UserPromptSubmit: re-arms the gates for the new prompt, and records the user's waive-review command.
  */
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, posix, relative, resolve } from "node:path";
@@ -20,8 +21,8 @@ import { checkFeedback, feedbackConfig, MAX_CHECKED } from "./pr-feedback.ts";
 import { approvalReminder, taskFileReminders, taskFileWarning } from "./approvals.ts";
 import { commandMatches, commandsUnder, owedCommands, resolveIgnore, resolveVerifyCommands, resolveVerifyPaths, UNKNOWN_FILE } from "./commands.ts";
 import { checkCommand, checkPath, otherReadings, ownBranchPush, tokenize, type GuardConfig, type GuardDecision } from "./patterns.ts";
-import { checkGateFiles, checkReview, checkReviewerCommand, parseReview, recordReview, notePr, recordVerdict, reviewedHead, settlePr, holdBack, touchedPrs } from "./reviews.ts";
-import { canonical } from "./repos.ts";
+import { branchRounds, checkGateFiles, checkReview, checkReviewDispatch, checkReviewerCommand, parseReview, recordReview, notePr, recordVerdict, reviewedHead, settlePr, holdBack, touchedPrs, waiveReview } from "./reviews.ts";
+import { canonical, projectRepos } from "./repos.ts";
 import { guardBaseline, guardScope, hooksPaths, repoIn, scopedConfig, scopedPath, strictest, type GuardBaseline } from "./scope.ts";
 import { heredocs, stripRedirects } from "./shell.ts";
 import { loadState, pruneStates, readRun, readRunStart, saveState, type RunRecord, type RunStart, type SessionState } from "./state.ts";
@@ -47,6 +48,8 @@ export interface HookInput {
 	agent_transcript_path?: string;
 	/** Stop and SubagentStop: the background tasks still running, as Claude Code lists them (see `agentsAtWork`). */
 	background_tasks?: unknown;
+	/** UserPromptSubmit: the text the user typed, as typed (a slash command too, before Claude Code expands it). */
+	prompt?: string;
 }
 
 export interface HookEnv {
@@ -76,6 +79,8 @@ export const BOOTSTRAP_MARKER = "eng-kit:using-skills bootstrap";
 const SHELL_TOOLS = new Set(["Bash", "PowerShell"]);
 /** The kit reviewer: `eng-kit:reviewer` as a plugin, `reviewer` in a project install. */
 const REVIEWER = /^(eng-kit:)?reviewer$/;
+/** The waive-review command as the user types it: the plugin name, or the project-install one. */
+const WAIVE_COMMAND = /^\/(eng-kit:)?waive-review\s*$/;
 const IMPLEMENTER = /^(eng-kit:)?implementer$/;
 const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 
@@ -174,6 +179,7 @@ function preToolUse(input: HookInput, env: HookEnv): HookResult {
 		const read = path ? strictest(checkPath("read", target, env.projectDir, loaded.config), checkPath("read", canonical(target), env.projectDir, loaded.config)) : { action: "allow" as const };
 		return respondTo(read, loaded.warnings);
 	}
+	if (tool === "Agent") return REVIEWER.test(String(input.tool_input?.subagent_type ?? "")) ? reviewDispatch(input, env) : {};
 	if (!SHELL_TOOLS.has(tool) && !EDIT_TOOLS.has(tool)) return {};
 	// No baseline (lost, unwritable, never taken): no repository loosens anything or pushes silently (lib/scope.ts).
 	const session = loadState(env.stateDir, input.session_id ?? "");
@@ -220,7 +226,7 @@ function preToolUse(input: HookInput, env: HookEnv): HookResult {
 		if (decision.action !== "block") decision = checkGateFiles(command, cwd, env.projectDir, GUARD_FILE, scope.kind !== "repo", env.stateDir) ?? decision;
 		if (decision.action !== "block" && config.reviewGate !== false) {
 			const waived = (checkout: string) => scope.repos.get(repoIn(scope, checkout) ?? "")?.reviewGate === false;
-			const options = { missing: "block" as const, waiver: '"reviewGate": false in .claude/guard.json', verify: resolveVerifyCommands(env.projectDir, { detect: false }).commands, waived, workspace: scope.repos.size > 0, powershell, repoOf: (dir: string) => repoIn(scope, dir) };
+			const options = { missing: "block" as const, waiver: '"reviewGate": false in .claude/guard.json', verify: resolveVerifyCommands(env.projectDir, { detect: false }).commands, waived, workspace: scope.repos.size > 0, powershell, repoOf: (dir: string) => repoIn(scope, dir), verifiedAt: (_where: string, sha: string) => verifiedAt(env, input.session_id ?? "", sha) };
 			decision = checkReview(command, cwd, env.projectDir, options, env.reviewsRoot) ?? decision;
 		}
 	} else {
@@ -242,6 +248,56 @@ function preToolUse(input: HookInput, env: HookEnv): HookResult {
 		bestEffort(() => saveState(env.stateDir, sessionId, { ...loadState(env.stateDir, sessionId), verifyCall: call }));
 	}
 	return respondTo(decision, warnings);
+}
+
+/**
+ * A kit reviewer about to start: refused while the edits are unverified (its verdict would only count as Inconclusive),
+ * and a question to the user before a third round without a Yes on the branch. The review gate's waiver turns it off.
+ */
+function reviewDispatch(input: HookInput, env: HookEnv): HookResult {
+	const loaded = loadGuardConfig(env.projectDir);
+	if (loaded.config.reviewGate === false) return { warning: loaded.warnings.join("\n") || undefined };
+	const sessionId = input.session_id ?? "";
+	const { commands } = resolveVerifyCommands(env.projectDir, { detect: false });
+	const state = verifiedState(env, sessionId, commands);
+	const owed = commands.filter((c) => !state.green.includes(c));
+	const { kind, repos } = projectRepos(env.projectDir);
+	const dirs = kind === "workspace" ? repos.map((r) => join(env.projectDir, r)) : [input.cwd || env.projectDir];
+	const rounds = Math.max(0, ...dirs.map((dir) => branchRounds(dir, env.projectDir, env.reviewsRoot)));
+	const decision = checkReviewDispatch({ unverified: state.unverified, owed, verifyLine: verifyLine(env.root, commands, owed), rounds });
+	return respondTo(decision ?? { action: "allow" }, loaded.warnings);
+}
+
+/** The session's verify state with changes no hook saw taken in and content already verified credited; never unverified without commands. */
+function verifiedState(env: HookEnv, sessionId: string, commands: string[]): SessionState {
+	let state = loadState(env.stateDir, sessionId);
+	if (commands.length === 0) return { ...state, unverified: false };
+	try {
+		const tracked = trackTree(env, sessionId);
+		state = creditByContent(env, sessionId, tracked.state, tracked.fresh, Date.now() + KEY_BUDGET_MS);
+	} catch {
+		// the saved state stands
+	}
+	return state;
+}
+
+/** Whether the checks passed on content equal to `sha`, with nothing changed on top of it: a Yes for the same change carries over only then. */
+function verifiedAt(env: HookEnv, sessionId: string, sha: string): boolean {
+	const commands = resolveVerifyCommands(env.projectDir, { detect: false }).commands;
+	try {
+		const tracked = trackTree(env, sessionId);
+		const state = commands.length === 0 ? { ...tracked.state, unverified: false } : creditByContent(env, sessionId, tracked.state, tracked.fresh, Date.now() + KEY_BUDGET_MS);
+		return !state.unverified && tracked.fresh !== undefined && cleanAt(tracked.fresh, sha);
+	} catch {
+		return false;
+	}
+}
+
+/** How to run the owed checks: the verify script, with `--only` for a subset in a form the gate credits as written. */
+function verifyLine(root: string, commands: string[], owed: string[]): string {
+	// Single quotes hold anything but `'`, and the gate reads `\` as `/`.
+	const subset = owed.length > 0 && owed.length < commands.length && owed.every((c) => !/['\\]/.test(c));
+	return subset ? `${verifyScriptCommand(root)} ${owed.map((c) => `--only ${shellWord(c)}`).join(" ")}` : verifyScriptCommand(root);
 }
 
 /** PreToolUse's answer: no opinion on an allowed call (Claude Code's own permission rules still apply), else deny or ask. */
@@ -917,9 +973,8 @@ function stopGates(input: HookInput, env: HookEnv): HookResult {
 			const changed = state.edited.length > 0 ? ` Changed since the last green run: ${state.edited.join(", ")}.` : "";
 			// verify.json `paths` can leave some commands green: name only the owed ones, and the script's `--only` for them.
 			const owed = commands.filter((c) => !state.green.includes(c));
-			// `--only` only in a form the gate credits as written: single quotes hold anything but `'`, and the gate reads `\` as `/`.
 			const subset = owed.length > 0 && owed.length < commands.length && owed.every((c) => !/['\\]/.test(c));
-			const script = subset ? `${verifyScriptCommand(env.root)} ${owed.map((c) => `--only ${shellWord(c)}`).join(" ")}` : verifyScriptCommand(env.root);
+			const script = verifyLine(env.root, commands, owed);
 			const how = `Run \`${script}\` as a command of its own, with nothing chained after it (its output is already short), or: ${(subset ? owed : commands).map((c) => `\`${c}\``).join(", ")}, and read the output.`;
 			reasons.push(
 				`Verify gate: files changed since the last passing verification.${changed} ${how} Report only checks that actually ran in this session; if a check fails, fix the cause or say it is failing. Your next message is the last one the user reads: make it the complete final report (what changed, what the user must do next, the checks you ran and their results), not only the verification.`,
@@ -1053,7 +1108,15 @@ function userPromptSubmit(input: HookInput, env: HookEnv): HookResult {
 		const { prTouched: _, ...rest } = state;
 		saveState(env.stateDir, sessionId, { ...rest, reminded: false, approvalReminded: false, workDocsReminded: false });
 	}
-	return {};
+	// Only the user types a prompt: the command as Claude Code runs it (first thing in the prompt, no arguments) waives.
+	if (!WAIVE_COMMAND.test(input.prompt ?? "")) return {};
+	const result = waiveReview(env.projectDir, { promptId: input.prompt_id || sessionId || "none", run: "user-waiver" }, env.reviewsRoot);
+	const done = result.waived.map((w) => `${w.sha.slice(0, 7)}${w.dir === env.projectDir ? "" : ` in ${relative(env.projectDir, w.dir)}`}`);
+	const additionalContext = [
+		done.length > 0 ? `eng-kit review gate: Waived by the user for ${done.join(", ")}. It lands that exact commit only; any later change needs a review or another waiver.` : undefined,
+		result.problems.length > 0 ? `eng-kit review gate: ${result.problems.join("; ")}.` : undefined,
+	].filter(Boolean).join("\n");
+	return { output: { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext } } };
 }
 
 /** Adds the PR branches a call touched to this prompt's list, for the PR feedback gate at Stop. */

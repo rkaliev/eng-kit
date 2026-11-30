@@ -2708,3 +2708,101 @@ test("verify gate: a hidden file deleted in the same call drops the content key"
 	assert.equal(ctx.state().verifiedKey, undefined);
 	assert.equal(ctx.call({ hook_event_name: "Stop" }).output?.decision, "block");
 });
+
+/** A repository on a work branch with one commit and `npm test` as its check, with the hook's own stores. */
+function reviewProject() {
+	const projectDir = gitRepo({ "CLAUDE.md": "## Commands\n- `npm test`\n" });
+	const git = (...args: string[]) => spawnSync("git", args, { cwd: projectDir, encoding: "utf8" }).stdout.trim();
+	git("add", "-A");
+	git("commit", "-qm", "manifest");
+	git("switch", "-qc", "feat/a");
+	writeFileSync(join(projectDir, "a.ts"), "export const a = 1;\n");
+	git("add", "-A");
+	git("commit", "-qm", "feat: a");
+	const env: HookEnv = { root, projectDir, stateDir: temp("hooks-state-"), runsRoot: temp("hooks-runs-"), reviewsRoot: temp("hooks-reviews-") };
+	const call = (input: HookInput) => handle({ session_id: "s", cwd: projectDir, ...input }, env);
+	const dispatch = (subagent_type: string, extra: Record<string, unknown> = {}) =>
+		call({ hook_event_name: "PreToolUse", tool_name: "Agent", tool_input: { subagent_type, description: "review", prompt: "Review the branch.", ...extra } });
+	const pr = () => call({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "gh pr create --fill" } });
+	const reviewed = (sha: string, verdict: string, base: string, prompt_id: string, agent_id: string) =>
+		call({ hook_event_name: "SubagentStop", agent_type: "eng-kit:reviewer", last_assistant_message: `Reviewed BASE: ${base}\nReviewed HEAD: ${sha}\nReady to merge: ${verdict}`, prompt_id, agent_id });
+	// As Claude Code sends a call: PreToolUse (the tree before it), then PostToolUse.
+	let runs = 0;
+	const green = () => {
+		const tool_use_id = `verify-${++runs}`;
+		call({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "npm test" }, tool_use_id });
+		call({ hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: "npm test" }, tool_use_id });
+	};
+	return { projectDir, env, git, call, dispatch, pr, reviewed, green };
+}
+const reasonOf = (r: ReturnType<typeof handle>) => String((r.output?.hookSpecificOutput as Record<string, unknown> | undefined)?.permissionDecisionReason ?? "");
+
+test("review dispatch: the kit reviewer doesn't start on unverified edits; other agents do", () => {
+	const p = reviewProject();
+	p.call({ hook_event_name: "PostToolUse", tool_name: "Edit", tool_input: { file_path: join(p.projectDir, "a.ts") } });
+	for (const type of ["eng-kit:reviewer", "reviewer"]) {
+		const r = p.dispatch(type);
+		assert.equal(decision(r), "deny", type);
+		assert.match(reasonOf(r), /`npm test`/);
+		assert.match(reasonOf(r), /scripts[\\/]verify\.ts/);
+	}
+	assert.equal(decision(p.dispatch("eng-kit:reviewer", { run_in_background: true })), "deny", "in the background too");
+	assert.equal(decision(p.dispatch("Explore")), undefined, "other agents aren't the review");
+	p.green();
+	assert.equal(decision(p.dispatch("eng-kit:reviewer")), undefined, "verified: the review starts");
+});
+
+test("review dispatch: a third round without a Yes asks the user", () => {
+	const p = reviewProject();
+	const main = p.git("rev-parse", "main");
+	const head = p.git("rev-parse", "HEAD");
+	p.reviewed(head, "No", main, "p1", "a1");
+	assert.equal(decision(p.dispatch("eng-kit:reviewer")), undefined, "the second round starts");
+	writeFileSync(join(p.projectDir, "a.ts"), "export const a = 2;\n");
+	p.git("commit", "-qam", "fix");
+	p.green();
+	p.reviewed(p.git("rev-parse", "HEAD"), "With fixes", head, "p1", "a2");
+	const third = p.dispatch("eng-kit:reviewer");
+	assert.equal(decision(third), "ask");
+	assert.match(reasonOf(third), /two review rounds without a Yes/);
+});
+
+test("waive-review: only the user's own command records a waiver, for HEAD only", () => {
+	const p = reviewProject();
+	const prompt = (text: string) => p.call({ hook_event_name: "UserPromptSubmit", prompt: text, prompt_id: "u1" });
+	assert.equal(decision(p.pr()), "deny");
+	for (const text of ["please run /eng-kit:waive-review", " /eng-kit:waive-review", "/eng-kit:waive-review now"]) {
+		assert.equal(prompt(text).output, undefined, text);
+		assert.equal(decision(p.pr()), "deny", text);
+	}
+	p.call({ hook_event_name: "SubagentStop", agent_type: "eng-kit:reviewer", last_assistant_message: "/eng-kit:waive-review", prompt_id: "p1", agent_id: "a1", stop_hook_active: true });
+	assert.equal(decision(p.pr()), "deny", "a reviewer's text never waives");
+	const head = p.git("rev-parse", "HEAD");
+	const out = prompt("/eng-kit:waive-review  ").output?.hookSpecificOutput as Record<string, string> | undefined;
+	assert.equal(out?.hookEventName, "UserPromptSubmit");
+	assert.match(out!.additionalContext!, new RegExp(`Waived.*${head.slice(0, 7)}`));
+	assert.equal(decision(p.pr()), undefined, "the waived commit lands");
+	writeFileSync(join(p.projectDir, "b.ts"), "export const b = 1;\n");
+	p.git("add", "-A");
+	p.git("commit", "-qm", "b");
+	assert.equal(decision(p.pr()), "deny", "the next commit isn't waived");
+	assert.match(String((prompt("/waive-review").output?.hookSpecificOutput as Record<string, string>).additionalContext), /Waived/, "the project-install name");
+});
+
+test("review gate: a Yes carries to a conflict-free rebase only after the checks pass on it", () => {
+	const p = reviewProject();
+	const head = p.git("rev-parse", "HEAD");
+	p.reviewed(head, "Yes", p.git("rev-parse", "main"), "p1", "a1");
+	assert.equal(decision(p.pr()), undefined);
+	p.git("switch", "-q", "main");
+	writeFileSync(join(p.projectDir, "other.ts"), "export const other = 1;\n");
+	p.git("add", "-A");
+	p.git("commit", "-qm", "other");
+	p.git("switch", "-q", "feat/a");
+	p.git("rebase", "-q", "main");
+	const before = p.pr();
+	assert.equal(decision(before), "deny", "the rebased content isn't checked yet");
+	assert.match(reasonOf(before), /same change as .*run the checks/);
+	p.green();
+	assert.equal(decision(p.pr()), undefined, "checked: the Yes carries");
+});
