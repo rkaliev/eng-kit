@@ -248,3 +248,19 @@ test("checklist rules carry unique stable IDs", () => {
 		assert.deepEqual(numbers, Array.from({ length: highest }, (_, i) => i + 1), `${prefix}: IDs in use and retired must be 01..${highest}`);
 	}
 });
+
+test("review process: one review per branch, only on verified code, two rounds before the user decides", () => {
+	const read = (path: string) => readFileSync(join(skillsDir, path), "utf8");
+	const executing = read("executing-plans/SKILL.md");
+	assert.doesNotMatch(executing, /After 3 rounds/, "no per-task review loop");
+	assert.doesNotMatch(executing, /Dispatch a fresh `reviewer`/, "no reviewer per plan task");
+	const requesting = read("requesting-code-review/SKILL.md");
+	assert.doesNotMatch(requesting, /after each task in subagent-per-task execution/);
+	assert.match(requesting, /only on verified code/);
+	assert.match(requesting, /two rounds/);
+	assert.match(requesting, /waive-review/);
+	assert.match(read("receiving-code-review/SKILL.md"), /after round 2/);
+	const gate = read("requesting-code-review/references/review-gate.md");
+	assert.match(gate, /Waived/);
+	assert.match(gate, /conflict-free rebase/);
+});
