@@ -264,7 +264,7 @@ function reviewDispatch(input: HookInput, env: HookEnv): HookResult {
 	const { kind, repos } = projectRepos(env.projectDir);
 	const dirs = kind === "workspace" ? repos.map((r) => join(env.projectDir, r)) : [input.cwd || env.projectDir];
 	const rounds = Math.max(0, ...dirs.map((dir) => branchRounds(dir, env.projectDir, env.reviewsRoot)));
-	const decision = checkReviewDispatch({ unverified: state.unverified, owed, verifyLine: verifyLine(env.root, commands, owed), rounds });
+	const decision = checkReviewDispatch({ unverified: state.unverified, owed, verifyLine: `\`${verifyLine(env.root, commands, owed)}\` as a command of its own`, rounds });
 	return respondTo(decision ?? { action: "allow" }, loaded.warnings);
 }
 
