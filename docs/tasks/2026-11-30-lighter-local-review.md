@@ -159,11 +159,11 @@ None: a plugin release. Existing review records stay valid; `Waived` and `carrie
 **Files:** Modify `extensions/guard.ts` · Test `tests/extensions.test.ts`
 **Interfaces:** Consumes Tasks 1–3
 
-- [ ] Write failing tests: `subagent reviewer on unverified edits is blocked` (`tool_call` `subagent` with `agent: "reviewer"`, and with `tasks: [{ agent: "reviewer" }]`, while `verifyState.unverified`) → `{ block: true }` naming the owed commands; `third round confirms` (UI confirm called; declined → block; no UI → block); `/waive-review records Waived` (registered command handler → record for HEAD, notifies the SHA); `landing after rebase carries` with verified state
-- [ ] Run `node --test tests/extensions.test.ts` → FAIL
-- [ ] Implement: collect agent names from `input.agent`, `input.tasks[].agent`, `input.chain[].agent`; `pi.registerCommand("waive-review", …)`; `verifiedAt` from `verifyState` (not `unverified`, clean tree, HEAD = sha)
-- [ ] Run `npm test`, `npm run typecheck` → PASS
-- [ ] Commit `feat(guard): check reviewer dispatch and add /waive-review`
+- [x] Write failing tests: `subagent reviewer on unverified edits is blocked` (`tool_call` `subagent` with `agent: "reviewer"`, and with `tasks: [{ agent: "reviewer" }]`, while `verifyState.unverified`) → `{ block: true }` naming the owed commands; `third round confirms` (UI confirm called; declined → block; no UI → block); `/waive-review records Waived` (registered command handler → record for HEAD, notifies the SHA); `landing after rebase carries` with verified state
+- [x] Run `node --test tests/extensions.test.ts` → FAIL
+- [x] Implement: collect agent names from `input.agent`, `input.tasks[].agent`, `input.chain[].agent`; `pi.registerCommand("waive-review", …)`; `verifiedAt` from `verifyState` (not `unverified`, clean tree, HEAD = sha)
+- [x] Run `npm test`, `npm run typecheck` → PASS
+- [x] Commit `feat(guard): check reviewer dispatch and add /waive-review`
 
 ### Task 6: skills
 
@@ -206,3 +206,7 @@ None: a plugin release. Existing review records stay valid; `Waived` and `carrie
 - Ruling: the hook e2e fixture sends PreToolUse before PostToolUse for its `npm test` run, as Claude Code does; with PostToolUse alone a commit made outside the hooks is charged to that run and the green never counts — test-fixture realism, not a weaker assertion.
 - Note: the dispatch check reads configured commands only (`detect: false`), as the review gate and the reviewer allowlist do; `"reviewGate": false` turns it off too.
 - Task 4: complete (eng-kit 32963dd..8075c7d; verify --only typecheck and test of src_claude → PASS; npm run validate → passed)
+- Ruling: `checkReviewDispatch` takes `verifyLine` as a whole phrase (Claude: "`node …/verify.ts` as a command of its own"; pi: "the run_verification tool (or: …)") — pi runs checks with a tool, not a shell line — cost if wrong: none; one wording in the shared lib.
+- Ruling: pi owes every configured command when unverified (its guard can't see the verify extension's per-command green set) — cost if wrong: a review blocked a little longer than Claude's for a docs-only edit with `paths`.
+- Note: pi `verifiedAt` = no unverified edits (after `creditByContent`), HEAD = sha, `git status --porcelain` empty.
+- Task 5: complete in the pi edition (pi 61c7e74..99bc302); eng-kit c00502d takes the shared wording.
