@@ -836,7 +836,7 @@ function checkSegments(command: string, cwd: string, projectDir: string, options
 				if (problem?.kind === "ask") asked.push(problem.text);
 				else if (problem?.kind === "plain") return { action: options.missing, reason: `Review gate: ${problem.text}` };
 				else if (problem) return decision(options.missing, problem.text, options);
-				const checked = options.baseChecks && baseChecked(where, base, ref, remote, options.baseChecks);
+				const checked = options.baseChecks && baseChecked(where, base, ref, remote, options.baseChecks, options.missing);
 				if (checked) return checked;
 			}
 		}
@@ -1177,7 +1177,8 @@ interface Problem {
 }
 
 /** Under `baseChecks`: a commit not yet on the remote base lands only once every check passed on it. */
-function baseChecked(where: string, base: string, ref: string, remote: string, checks: VerifiedAt): GuardDecision | undefined {
+/** `missing`: what an unchecked commit gets, as for a missing review (pi asks, Claude Code refuses). */
+function baseChecked(where: string, base: string, ref: string, remote: string, checks: VerifiedAt, missing: "block" | "confirm"): GuardDecision | undefined {
 	const sha = git(where, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
 	if (!sha) return undefined;
 	const tracking = `refs/remotes/${remote}/${base}`;
@@ -1185,7 +1186,7 @@ function baseChecked(where: string, base: string, ref: string, remote: string, c
 	const verified = checks(where, sha);
 	if (verified === true) return undefined;
 	if (typeof verified === "object") return { action: "confirm", reason: `Review gate: can't check ${short(sha)} before it lands on the base: ${verified.cannot}.` };
-	return { action: "block", reason: `Review gate: ${short(sha)} lands on the base once ${verified}: under checks: ci its review may rest on the fast checks, and CI ran on the PR, not on this commit. Run every verification command on it first.` };
+	return { action: missing, reason: `Review gate: ${short(sha)} lands on the base once ${verified}: under checks: ci its review may rest on the fast checks, and CI ran on the PR, not on this commit. Run every verification command on it first.` };
 }
 
 function uncovered(where: string, projectDir: string, base: string, ref: string, remote: string, root?: string, verifiedAt?: VerifiedAt): Problem | undefined {

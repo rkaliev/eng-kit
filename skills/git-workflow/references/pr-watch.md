@@ -9,7 +9,7 @@ node "<kit root>/scripts/pr-watch.ts"                      # the current branch'
 node "<kit root>/scripts/pr-watch.ts" --pr 48 --ack <ack>  # after handling an event
 ```
 
-Run it with the shell's background mode and end the turn; the process's exit wakes you. Never `sleep`, poll with `gh`, or watch the process yourself. `--ack` takes the handled event's `ack` field as it is: it holds every id handled so far, so old evidence doesn't come back. Other flags: `--repo <dir>` (in a folder of repositories: the repository whose PR it is), `--branch`, `--timeout <s>` (default 3600), `--interval <s>` (30), `--quiet <s>` (120).
+Under the gate modes, add the session's `--checks`, `--review` and `--review-check` (from the session folder's `.claude/guard.json`, as the Stop hook names them) on every launch and relaunch: a watcher without them waits by the repository's own modes and doesn't count. Run it with the shell's background mode and end the turn; the process's exit wakes you. Never `sleep`, poll with `gh`, or watch the process yourself. `--ack` takes the handled event's `ack` field as it is: it holds every id handled so far, so old evidence doesn't come back. Other flags: `--repo <dir>` (in a folder of repositories: the repository whose PR it is), `--branch`, `--timeout <s>` (default 3600), `--interval <s>` (30), `--quiet <s>` (120).
 
 ## The event
 
