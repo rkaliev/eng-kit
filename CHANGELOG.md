@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.45.0
+
+- **Gate modes: `checks` and `review` in `.claude/guard.json`.** Both default to `local`, which keeps every gate as it was. A project whose CI runs every check on each PR, or that has a reviewer on the server, can make the local loop lighter; landing on the base keeps the review gate's rules in every mode.
+- **`"checks": "ci"`.** Stop no longer sends Claude back for unverified edits. A push, `gh pr create` or `glab mr create` is denied until the fast checks (`"fast"` in `.claude/verify.json`, every command by default) passed on the commit it sends, matched by content wherever HEAD is; the reason names the verify script with `--only` for each. The kit reviewer starts once the fast checks passed. A PR needs no local `Yes`: the review comes after CI, when the PR watcher reports the new `review-due` event (every check passed on a head without a `Yes`), and `ready` follows the `Yes`.
+- **`"review": "server"`.** A PR needs no local `Yes`, and the watcher's `ready` also needs a submitted review of the head by someone other than the PR author, or a successful check named by `"reviewCheck"`; otherwise it ends `blocked` with `no-review`.
+- **A PR is followed until CI reports.** Under either mode, when the prompt pushed to a PR branch or opened a PR, Stop sends Claude back once until a PR watcher follows that PR or has reported a final event for its head. The watcher writes a small record per PR in the temp folder for this.
+- **kit-init proposes the modes.** It finds CI that runs on pull requests (a GitHub workflow on `pull_request` or `pull_request_target`, a GitLab pipeline on merge requests) and proposes `"checks": "ci"` and a `fast` list (the linters, type checkers and formatters among the commands) in new files, or names the keys to add to existing ones. It never sets `review: server`.
+- requesting-code-review, git-workflow, verification-before-completion, ci-quality-gates and finish describe the modes; git-workflow's PR body template moved to `references/pr-body.md`.
+
 ## 0.44.0
 
 - **One review per branch, on verified code.** executing-plans no longer dispatches a reviewer after each plan task in subagent-per-task mode: the whole branch is reviewed once at Finish (writing-plans, finish and git-workflow say the same). The guard refuses to start the kit reviewer (PreToolUse on `Agent`, `subagent_type` `reviewer` or `eng-kit:reviewer`, in the background too) while edits are unverified, naming the owed checks, instead of recording an `Inconclusive` after the run.
