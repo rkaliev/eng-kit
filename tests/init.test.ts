@@ -19,6 +19,7 @@ function project(files: Record<string, string>) {
 }
 
 const scripts = (s: Record<string, string>) => JSON.stringify({ scripts: s });
+const targets = (dir: string) => Object.fromEntries(planInit(dir).map((i) => [i.target, i]));
 const byTarget = (dir: string) => Object.fromEntries(planInit(dir).map((i) => [i.target, i]));
 
 test("verify commands come from CLAUDE.md or AGENTS.md first", () => {
@@ -232,4 +233,40 @@ test("CI coverage treats a turbo run as covering the verify tasks it includes (f
 	for (const [name, run, commands, covered] of cases) {
 		assert.deepEqual(ciCoverage(ci(run), commands).missing, covered ? [] : commands, name);
 	}
+});
+
+test("prTriggered finds CI that runs on pull or merge requests", async () => {
+	const { prTriggered } = await import("../lib/ci.ts");
+	const wf = (on: string) => project({ ".github/workflows/ci.yml": `name: ci\n${on}\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n` });
+	for (const on of ["on: pull_request", "on: [push, pull_request]", "on: pull_request_target", '"on":\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]', "on:\n  - push\n  - pull_request"]) {
+		assert.deepEqual(prTriggered(wf(on)), [".github/workflows/ci.yml"], on);
+	}
+	assert.deepEqual(prTriggered(wf("on:\n  push:\n    branches: [main]\n# pull_request: later")), [], "only push");
+	assert.deepEqual(prTriggered(wf("on: push")), []);
+	const gitlab = 'test:\n  rules:\n    - if: $CI_PIPELINE_SOURCE == "merge_request_event"\n  script:\n    - npm test\n';
+	assert.deepEqual(prTriggered(project({ ".gitlab-ci.yml": gitlab })), [".gitlab-ci.yml"]);
+	assert.deepEqual(prTriggered(project({ ".gitlab-ci.yml": "test:\n  script:\n    - npm test\n" })), []);
+});
+
+test("kit-init proposes checks: ci and a fast list when CI runs on pull requests", () => {
+	const ci = ".github/workflows/ci.yml";
+	const workflow = "on: [push, pull_request]\njobs:\n  t:\n    steps:\n      - run: npm test\n";
+	const pkg = scripts({ test: "vitest run", lint: "eslint .", typecheck: "tsc" });
+	const plan = targets(project({ "package.json": pkg, [ci]: workflow }));
+	const guard = JSON.parse(plan[".claude/guard.json"]!.content!);
+	assert.equal(guard.checks, "ci");
+	assert.equal(guard.review, undefined, "never review: server");
+	assert.match(plan[".claude/guard.json"]!.why, /"review": "server"/, "says how to enable the server review");
+	assert.deepEqual(JSON.parse(plan[".claude/verify.json"]!.content!).fast, ["npm run typecheck", "npm run lint"]);
+	const none = targets(project({ "package.json": pkg, [ci]: "on: push\njobs: {}\n" }));
+	assert.equal(JSON.parse(none[".claude/guard.json"]!.content!).checks, undefined, "no CI on pull requests: no mode");
+	assert.equal(JSON.parse(none[".claude/verify.json"]!.content!).fast, undefined);
+	const chosen = targets(project({ "package.json": pkg, [ci]: workflow, ".claude/guard.json": JSON.stringify({ checks: "local" }) }));
+	assert.equal(chosen[".claude/guard.json"]!.status, "exists");
+	assert.doesNotMatch(chosen[".claude/guard.json"]!.why, /checks/, "a project that chose a mode is left as is");
+	const unset = targets(project({ "package.json": pkg, [ci]: workflow, ".claude/guard.json": "{}", ".claude/verify.json": JSON.stringify({ commands: ["npm run lint", "npm test"] }) }));
+	assert.equal(unset[".claude/guard.json"]!.status, "exists", "an existing file is never rewritten");
+	assert.match(unset[".claude/guard.json"]!.why, /add "checks": "ci"/, "it names the key to add");
+	assert.equal(unset[".claude/verify.json"]!.status, "exists");
+	assert.match(unset[".claude/verify.json"]!.why, /add "fast": \["npm run lint"\]/);
 });
