@@ -2891,3 +2891,75 @@ test("review dispatch: in a folder of repositories the rounds are the dispatchin
 	assert.equal(dispatch(join(projectDir, "b")), undefined, "b's review isn't held by a's rounds");
 	assert.equal(dispatch(projectDir), "ask", "from the folder itself, any repository counts");
 });
+
+test("review gate: a Yes carries to a local merge of the rebased branch, wherever HEAD is", () => {
+	const p = reviewProject();
+	p.reviewed(p.git("rev-parse", "HEAD"), "Yes", p.git("rev-parse", "main"), "p1", "a1");
+	p.git("switch", "-q", "main");
+	writeFileSync(join(p.projectDir, "other.ts"), "export const other = 1;\n");
+	p.git("add", "-A");
+	p.git("commit", "-qm", "other");
+	p.git("switch", "-q", "feat/a");
+	p.git("rebase", "-q", "main");
+	p.green();
+	p.git("switch", "-q", "main");
+	const merge = p.call({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "git merge --ff-only feat/a" } });
+	assert.equal(decision(merge), undefined, "the checks passed on feat/a's content; HEAD on main doesn't matter");
+});
+
+test("review gate: a verify run's record from before this call doesn't prove the content", () => {
+	const p = reviewProject();
+	p.reviewed(p.git("rev-parse", "HEAD"), "Yes", p.git("rev-parse", "main"), "p1", "a1");
+	p.git("commit", "-q", "--amend", "-m", "reworded");
+	const fresh = (input: HookInput) => handle({ session_id: "s3", cwd: p.projectDir, ...input }, p.env);
+	fresh({ hook_event_name: "SessionStart", source: "startup" });
+	writeRun(p.projectDir, { ok: true, commands: ["npm test"], startedAt: Date.now() - 60_000, finishedAt: Date.now() - 30_000 }, p.env.runsRoot);
+	const verify = `node "${join(root, "scripts", "verify.ts")}"`;
+	fresh({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: verify }, tool_use_id: "v1" });
+	fresh({ hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: verify }, tool_use_id: "v1" });
+	const landing = ["gh", "pr", "create", "--fill"].join(" ");
+	assert.equal(decision(fresh({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: landing } })), "deny");
+});
+
+test("review gate: in a folder of repositories a Yes carries in its own repository only", () => {
+	const projectDir = temp("hooks-ws-carry-");
+	writeFileSync(join(projectDir, "CLAUDE.md"), "## Commands\n- `npm test`\n");
+	const reviewsRoot = temp("hooks-reviews-");
+	const gits: Record<string, (...args: string[]) => string> = {};
+	for (const name of ["a", "b"]) {
+		const dir = join(projectDir, name);
+		mkdirSync(dir);
+		const git = (...args: string[]) => spawnSync("git", args, { cwd: dir, encoding: "utf8" }).stdout.trim();
+		git("init", "-q", "-b", "main");
+		git("config", "user.email", "t@example.com");
+		git("config", "user.name", "t");
+		writeFileSync(join(dir, "README.md"), "x\n");
+		git("add", "-A");
+		git("commit", "-qm", "init");
+		git("switch", "-qc", "feat/x");
+		writeFileSync(join(dir, "x.ts"), `export const ${name} = 1;\n`);
+		git("add", "-A");
+		git("commit", "-qm", "x");
+		gits[name] = git;
+	}
+	const env: HookEnv = { root, projectDir, stateDir: temp("hooks-state-"), runsRoot: temp("hooks-runs-"), reviewsRoot };
+	const call = (input: HookInput) => handle({ session_id: "s", cwd: projectDir, ...input }, env);
+	call({ hook_event_name: "SessionStart", source: "startup" });
+	const a = gits.a!;
+	recordVerdict(join(projectDir, "a"), a("rev-parse", "HEAD"), "Yes", { promptId: "p1", run: "r1" }, reviewsRoot, { base: a("rev-parse", "main") });
+	for (const name of ["a", "b"]) {
+		const git = gits[name]!;
+		git("switch", "-q", "main");
+		writeFileSync(join(projectDir, name, "other.ts"), "export const other = 1;\n");
+		git("add", "-A");
+		git("commit", "-qm", "other");
+		git("switch", "-q", "feat/x");
+		git("rebase", "-q", "main");
+	}
+	call({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "npm test" }, tool_use_id: "t1" });
+	call({ hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: "npm test" }, tool_use_id: "t1" });
+	const pr = (name: string) => decision(call({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: `cd ${name} && ${["gh", "pr", "create", "--fill"].join(" ")}` } }));
+	assert.equal(pr("a"), undefined, "a's Yes carries to a's rebased commit");
+	assert.equal(readReviews(join(projectDir, "a"), reviewsRoot).filter((r) => r.sha === a("rev-parse", "HEAD")).length, 1, "recorded in a's store");
+	assert.equal(pr("b"), "deny", "b has no Yes of its own: nothing carries from a");
+});

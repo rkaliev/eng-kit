@@ -14,6 +14,7 @@
  * - PreToolUse on Agent: a kit reviewer doesn't start on unverified edits, and a third round without a Yes asks.
  * - UserPromptSubmit: re-arms the gates for the new prompt, and records the user's waive-review command.
  */
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, posix, relative, resolve } from "node:path";
 import { readProjectJson } from "./config.ts";
@@ -21,7 +22,7 @@ import { checkFeedback, feedbackConfig, MAX_CHECKED } from "./pr-feedback.ts";
 import { approvalReminder, taskFileReminders, taskFileWarning } from "./approvals.ts";
 import { commandMatches, commandsUnder, owedCommands, resolveIgnore, resolveVerifyCommands, resolveVerifyPaths, UNKNOWN_FILE } from "./commands.ts";
 import { checkCommand, checkPath, otherReadings, ownBranchPush, tokenize, type GuardConfig, type GuardDecision } from "./patterns.ts";
-import { branchRounds, checkGateFiles, checkReview, checkReviewDispatch, checkReviewerCommand, checkWaiverLaunch, parseReview, recordReview, notePr, recordVerdict, reviewedHead, settlePr, holdBack, touchedPrs, waiveReview } from "./reviews.ts";
+import { type VerifiedAt, branchRounds, checkGateFiles, checkReview, checkReviewDispatch, checkReviewerCommand, checkWaiverLaunch, parseReview, recordReview, notePr, recordVerdict, reviewedHead, settlePr, holdBack, touchedPrs, waiveReview } from "./reviews.ts";
 import { canonical, projectRepos } from "./repos.ts";
 import { guardBaseline, guardScope, hooksPaths, repoIn, scopedConfig, scopedPath, strictest, type GuardBaseline } from "./scope.ts";
 import { heredocs, stripRedirects } from "./shell.ts";
@@ -29,7 +30,7 @@ import { loadState, pruneStates, readRun, readRunStart, saveState, type RunRecor
 import { appendSessionSnapshot, appendUsage, readTranscriptUsage, total, type Tokens } from "./usage.ts";
 import { verifyTimeoutSec } from "./verify-run.ts";
 import { checkWorkDocs, currentBranch, WORK_DOC_DIRS, workDocsReminder } from "./workdocs.ts";
-import { callChangesSplit, cleanAt, contentKey, ignoredPath, KEY_BUDGET_MS, keyCovers, keyCoversAll, trackedChanges, ignoreFilter, treeFingerprint, verificationOnly, type Tree } from "./worktree.ts";
+import { callChangesSplit, cleanAt, commitTree, contentKey, ignoredPath, KEY_BUDGET_MS, keyCovers, keyCoversAll, trackedChanges, ignoreFilter, treeFingerprint, verificationOnly, type Tree } from "./worktree.ts";
 
 export interface HookInput {
 	hook_event_name?: string;
@@ -227,7 +228,7 @@ function preToolUse(input: HookInput, env: HookEnv): HookResult {
 		if (decision.action !== "block") decision = checkWaiverLaunch(command) ?? decision;
 		if (decision.action !== "block" && config.reviewGate !== false) {
 			const waived = (checkout: string) => scope.repos.get(repoIn(scope, checkout) ?? "")?.reviewGate === false;
-			const options = { missing: "block" as const, waiver: 'one commit by typing /eng-kit:waive-review, which then asks at its landing; or entirely with "reviewGate": false in .claude/guard.json', verify: resolveVerifyCommands(env.projectDir, { detect: false }).commands, waived, workspace: scope.repos.size > 0, powershell, repoOf: (dir: string) => repoIn(scope, dir), verifiedAt: (_where: string, sha: string) => verifiedAt(env, input.session_id ?? "", sha) };
+			const options = { missing: "block" as const, waiver: 'one commit by typing /eng-kit:waive-review, which then asks at its landing; or entirely with "reviewGate": false in .claude/guard.json', verify: resolveVerifyCommands(env.projectDir, { detect: false }).commands, waived, workspace: scope.repos.size > 0, powershell, repoOf: (dir: string) => repoIn(scope, dir), verifiedAt: (where: string, sha: string) => verifiedAt(env, input.session_id ?? "", where, sha) };
 			decision = checkReview(command, cwd, env.projectDir, options, env.reviewsRoot) ?? decision;
 		}
 	} else {
@@ -286,24 +287,34 @@ function verifiedState(env: HookEnv, sessionId: string, commands: string[]): Ses
 }
 
 /**
- * `true` when the checks passed on exactly `sha`'s content: it is checked out with nothing changed on top of it, and its
- * content key is the one the last passing run of every check stored. Otherwise what must happen first, for the carry's reason.
+ * `true` when the checks passed on exactly `sha`'s content: the content key of that commit (in a workspace, with the other
+ * parts as they are now) is the one the last passing run of every check stored, wherever HEAD is (a local merge, a
+ * worktree). Otherwise what must happen first, or `cannot` when no run here could prove it.
  */
-function verifiedAt(env: HookEnv, sessionId: string, sha: string): true | string {
+function verifiedAt(env: HookEnv, sessionId: string, where: string, sha: string): ReturnType<VerifiedAt> {
 	const { commands, error } = resolveVerifyCommands(env.projectDir);
-	if (error || commands.length === 0) return "checks are configured and pass on it (none can be read here, so the Yes can't carry: review this commit)";
+	if (error || commands.length === 0) return { cannot: "no verification commands can be read here" };
 	const run = `the checks pass on it: run \`${verifyScriptCommand(env.root)}\` as a command of its own`;
 	try {
 		const tracked = trackTree(env, sessionId);
-		const fresh = tracked.fresh;
-		if (!fresh || !cleanAt(fresh, sha)) return `${sha.slice(0, 7)} is checked out with nothing changed on top of it (commit or stash the rest), and ${run}`;
 		const state = tracked.state;
-		if (state.unverified || state.verifiedKey === undefined || state.gitOff) return run;
-		const key = contentKey(env.projectDir, fresh, commands, { deadline: Date.now() + KEY_BUDGET_MS, ignore: resolveIgnore(env.projectDir) });
+		if (state.gitOff) return { cannot: "the working tree isn't fingerprinted in this session" };
+		if (state.verifiedKey === undefined) return run;
+		const top = gitTop(where);
+		const repo = top === undefined ? undefined : relative(canonical(env.projectDir), canonical(top));
+		const tree = repo === undefined || repo.startsWith("..") ? undefined : commitTree(tracked.fresh, repo, sha);
+		if (tree === undefined) return { cannot: "the commit's repository isn't fingerprinted in this session" };
+		const key = contentKey(env.projectDir, tree, commands, { deadline: Date.now() + KEY_BUDGET_MS, ignore: resolveIgnore(env.projectDir) });
 		return key !== undefined && key === state.verifiedKey ? true : run;
 	} catch {
 		return run;
 	}
+}
+
+/** The top folder of the git checkout holding `dir`. */
+function gitTop(dir: string): string | undefined {
+	const r = spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd: dir, encoding: "utf8", timeout: 5000 });
+	return r.status === 0 ? r.stdout.trim() : undefined;
 }
 
 /** How to run the owed checks: the verify script, with `--only` for a subset in a form the gate credits as written. */
@@ -483,8 +494,12 @@ function creditCall(env: HookEnv, sessionId: string, state: SessionState, call: 
 	if (!state.unverified) {
 		// Already verified (a new session starts so): a passing run of every check still proves this content, which a Yes
 		// carried across a rebase needs (`verifiedAt`).
-		const run = isVerifyRun && commands.length > 0 ? readRun(env.projectDir, env.runsRoot) : undefined;
-		if (run?.ok && Date.now() - run.finishedAt < RUN_MAX_AGE_MS && commands.every((c) => run.commands.includes(c))) saveState(env.stateDir, sessionId, keyed(env, state, keyTree));
+		// Only the record of the run this call launched (`ownRun`): an older or another session's record proves nothing now.
+		const run = isVerifyRun && commands.length > 0 ? ownRun(state, state.verifyCall?.id, readRun(env.projectDir, env.runsRoot)) : undefined;
+		const byScript = run?.ok === true && Date.now() - run.finishedAt < RUN_MAX_AGE_MS && commands.every((c) => run.commands.includes(c));
+		// An exact, passing run of every configured command in this call counts the same.
+		const byCommands = !isVerifyRun && !failed && commands.length > 0 && commands.every((c) => commandMatches(shell, c));
+		if (byScript || byCommands) saveState(env.stateDir, sessionId, keyed(env, state, keyTree));
 		return;
 	}
 	const credit = (passed: string[]) => saveState(env.stateDir, sessionId, withKey(env, state, credited(state, commands, passed), keyTree));
