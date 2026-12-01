@@ -3063,6 +3063,7 @@ test("checks: ci — the prompt's PR push needs a PR watcher before Stop", () =>
 	for (const [record, settled] of [
 		[{ pr: 48, head: "abc123", event: "ready" as const, pid: 1, at: 1 }, true],
 		[{ pr: 48, head: "old999", event: "ready" as const, pid: 1, at: 1 }, false],
+		[{ pr: 49, head: "abc123", event: "ready" as const, pid: 1, at: 1 }, false],
 		[{ pr: 48, head: "abc123", pid: process.pid, at: Date.now() }, true],
 		[{ pr: 48, head: "old999", pid: process.pid, at: Date.now() }, true],
 		[{ pr: 48, head: "abc123", pid: process.pid, at: Date.now() - 10 * 60_000 }, false],

@@ -62,7 +62,8 @@ export interface ReviewGateOptions {
 	/** In a workspace: the repository folder holding a folder, so a checkout nested in another repository is told apart. */
 	repoOf?: (dir: string) => string | undefined;
 	/** Whether the session's checks passed on content equal to `sha` (a clean tree there): a Yes carries over only then. */
-	verifiedAt?: VerifiedAt;	/** A new PR and a push to a PR branch need no Yes (`review: "server"`, or `checks: "ci"` where CI runs on the PR). */
+	verifiedAt?: VerifiedAt;
+	/** A new PR and a push to a PR branch need no Yes (`review: "server"`, or `checks: "ci"` where CI runs on the PR). */
 	prWithoutYes?: boolean;
 }
 

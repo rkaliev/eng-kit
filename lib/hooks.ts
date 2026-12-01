@@ -15,7 +15,7 @@
  * - UserPromptSubmit: re-arms the gates for the new prompt, and records the user's waive-review command.
  */
 import { spawnSync } from "node:child_process";
-import { prTriggered } from "./ci.ts";
+import { gitlabUnwatched, mrWatchedAfter } from "./ci.ts";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, posix, relative, resolve } from "node:path";
 import { readProjectJson } from "./config.ts";
@@ -1304,41 +1304,13 @@ function userPromptSubmit(input: HookInput, env: HookEnv): HookResult {
 	return { output: { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext } } };
 }
 
-/** `glab ci status … --live`, the pipeline watch git-workflow names for GitLab (in the background, it counts at launch). */
-const GLAB_WATCH = /\bglab\s+ci\s+status\b[^\n;&|]*\s--live\b/;
-
 /**
- * Keeps which repositories' pipelines this prompt watched after its last push there: a push forgets its repository,
- * and a `glab ci status --live` call (run from the repository, or after `cd <dir> &&`) records it.
+ * Keeps which repositories' pipelines this prompt watched after its last push there (lib/ci.ts `mrWatchedAfter`).
  */
 function noteMrWatch(env: HookEnv, sessionId: string, shell: string, cwd: string, touched: Array<{ dir: string }>): void {
-	const pushed = new Set(touched.map((t) => topOf(t.dir)).filter((d): d is string => d !== undefined));
-	const lead = /^\s*cd\s+("[^"]+"|'[^']+'|\S+)\s*&&/.exec(shell);
-	const watched = GLAB_WATCH.test(shell) ? topOf(lead ? resolve(cwd, lead[1]!.replace(/^["']|["']$/g, "")) : cwd) : undefined;
-	if (pushed.size === 0 && watched === undefined) return;
 	const state = loadState(env.stateDir, sessionId);
-	const kept = (state.mrWatched ?? []).filter((d) => !pushed.has(d));
-	saveState(env.stateDir, sessionId, { ...state, mrWatched: watched === undefined || kept.includes(watched) ? kept : [...kept, watched] });
-}
-
-/** A folder's git top folder, or undefined outside git. */
-function topOf(dir: string): string | undefined {
-	const r = spawnSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], { encoding: "utf8", timeout: 5000 });
-	return r.status === 0 ? r.stdout.trim() : undefined;
-}
-
-/**
- * The branches the prompt pushed in a GitLab repository whose CI runs on merge requests (not on GitHub, and
- * `.gitlab-ci.yml` naming merge requests: lib/ci.ts `prTriggered`), with no pipeline watch after the push.
- */
-function gitlabUnwatched(touched: Array<{ dir: string; branch?: string }>, watched: string[]): Array<{ dir: string; branch?: string }> {
-	return touched.flatMap((t) => {
-		const top = topOf(t.dir);
-		if (top === undefined || watched.includes(top)) return [];
-		const remote = spawnSync("git", ["-C", top, "remote", "get-url", "origin"], { encoding: "utf8", timeout: 5000 });
-		if (remote.status === 0 && /github\.com/i.test(remote.stdout)) return [];
-		return prTriggered(top).includes(".gitlab-ci.yml") ? [{ dir: top, branch: t.branch }] : [];
-	});
+	const next = mrWatchedAfter(shell, cwd, touched, state.mrWatched ?? []);
+	if (next) saveState(env.stateDir, sessionId, { ...state, mrWatched: next });
 }
 
 /** Adds the PR branches a call touched to this prompt's list, for the PR feedback gate at Stop. */
