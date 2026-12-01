@@ -243,7 +243,7 @@ function preToolUse(input: HookInput, env: HookEnv): HookResult {
 			const { commands } = resolveVerifyCommands(env.projectDir);
 			const { fast } = resolveFastCommands(env.projectDir, commands);
 			const sessionId = input.session_id ?? "";
-			const fastGate = checkFastLanding(command, cwd, env.projectDir, { fastAt: (where, sha) => fastAt(env, sessionId, where, sha), verifyLine: verifyLine(env.root, commands, fast), powershell });
+			const fastGate = checkFastLanding(command, cwd, env.projectDir, { fastAt: (where, sha) => fastAt(env, sessionId, where, sha), verifyLine: `\`${verifyLine(env.root, commands, fast)}\` as a command of its own`, powershell });
 			if (fastGate) decision = fastGate;
 			else if (commands.length === 0 && SENDS.test(command) && !session.fastNoticed) {
 				warnings.push("eng-kit: checks: ci, but no verification commands are configured here, so a push is checked by nothing locally; CI decides.");
