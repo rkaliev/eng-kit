@@ -176,8 +176,8 @@ None: a plugin release; projects without the keys behave exactly as 0.44.0.
 **Files:** Modify `extensions/verify.ts` (`fastKey`, `verifyState.fastAt`; `agent_end` follow-up skipped under `checks: ci`; the watch requirement at `agent_end` beside the PR feedback follow-up), `extensions/lib/verify-state.ts`, `extensions/guard.ts` (`checkFastLanding` as a confirm under `checks: ci`; `prWithoutYes`; dispatch owes `fast`) · Test `tests/extensions.test.ts`
 **Interfaces:** Consumes Tasks 1–5
 
-- [ ] Write failing tests mirroring Task 6 (a)–(e) with pi's forms: a confirm (blocked without a UI) where Claude denies; the follow-up message at `agent_end` instead of a Stop send-back
-- [ ] Run → FAIL; implement; run `npm test`, `npm run typecheck` → PASS; commit `feat(guard): wire the gate modes`
+- [x] Write failing tests mirroring Task 6 (a)–(e) with pi's forms: a confirm (blocked without a UI) where Claude denies; the follow-up message at `agent_end` instead of a Stop send-back
+- [x] Run → FAIL; implement; run `npm test`, `npm run typecheck` → PASS; commit `feat(guard): wire the gate modes`
 
 ### Task 8: kit-init
 
@@ -226,3 +226,8 @@ None: a plugin release; projects without the keys behave exactly as 0.44.0.
 - Note: the watch-requirement test needed a GitHub-shaped origin and a PR node naming its head repository, as `collectPrState` checks in a real checkout.
 - Pre-existing flake: `tests/pr-feedback.test.ts:237` ("error cases", a 5 s `gh` deadline) timed out once under the full parallel suite; the file passed alone 3/3 and the full suite passed on the next run. Already a 0.44.0 follow-up (load-sensitive 5 s deadlines); not touched here.
 - Task 6: complete (eng-kit b8187ba..ee521ef; typecheck PASS; npm test PASS on rerun after the flake above; validate passed)
+- Ruling: `checkFastLanding` takes `verifyLine` as a phrase, as `checkReviewDispatch` does (shared lib + the Claude hook, eng-kit ef679fa), so pi can name the run_verification tool — cost if wrong: none; the Claude text is unchanged.
+- Ruling: pi shares `verifyState.owed(commands)` (the commands not green since the last counted edit), so under `checks: ci` the reviewer dispatch owes only the fast commands not yet passed; under `local` it keeps owing every command, as before — cost if wrong: none.
+- Ruling: a passing check while the edits are verified still keys the fast tier in pi (`keyFast` beside `markGreen`), as Claude does in `creditCall` — a push right after a lint run passes.
+- Note: in pi the no-commands notice is a UI note once per session (`fastNoted`), the fast gate is a confirm (blocked without a UI), and the watch requirement names the watch_pr tool.
+- Task 7: complete (pi a832d84..0063a27, eng-kit 153b005..ef679fa; 7 new pi tests and the shared phrase assertion seen failing first; kit verify from the workspace root: typecheck and test of src, src_claude, src_jig → PASS)
