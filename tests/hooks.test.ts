@@ -8,6 +8,7 @@ import { slowGit } from "./slow-git.ts";
 import { BOOTSTRAP_MARKER, handle, respond, runsVerifyScript, type HookEnv, type HookInput } from "../lib/hooks.ts";
 import { readReports, readReviews, recordVerdict, reviewsDir } from "../lib/reviews.ts";
 import { branchSummary } from "../lib/usage.ts";
+import { writeWatchRecord } from "../lib/pr-watch.ts";
 import { loadState, readRun, readRunStart, runFile, saveState, writeRun } from "../lib/state.ts";
 
 /** Temp folders this file makes, removed when its tests end. */
@@ -2969,4 +2970,152 @@ test("guard config: an unknown gate mode is reported once in the hook's warning 
 	const read = call({ hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path: "README.md" } });
 	assert.match(String(read.warning), /"checks" must be one of "local", "ci"; it counts as "local"/);
 	assert.doesNotMatch(String(read.warning), /"review"/, "a known value isn't reported");
+});
+
+// ---- Gate modes (0.45.0) ----
+
+/** A repository with a bare remote, on branch feat/a one commit ahead of main, with the given guard and verify configs. */
+function modeProject(guard: Record<string, unknown>, verify?: Record<string, unknown>, files: Record<string, string> = {}) {
+	const projectDir = temp("hooks-modes-");
+	const remote = temp("hooks-modes-remote-");
+	const git = (...args: string[]) => spawnSync("git", args, { cwd: projectDir, encoding: "utf8" }).stdout.trim();
+	spawnSync("git", ["init", "-q", "--bare", "-b", "main"], { cwd: remote });
+	git("init", "-q", "-b", "main");
+	git("config", "user.email", "t@example.com");
+	git("config", "user.name", "t");
+	mkdirSync(join(projectDir, ".claude"));
+	writeFileSync(join(projectDir, ".claude", "guard.json"), JSON.stringify(guard));
+	if (verify) writeFileSync(join(projectDir, ".claude", "verify.json"), JSON.stringify(verify));
+	for (const [name, content] of Object.entries({ "README.md": "x\n", ...files })) writeFileSync(join(projectDir, name), content);
+	git("add", "-A");
+	git("commit", "-qm", "init");
+	git("remote", "add", "origin", remote);
+	git("push", "-q", "origin", "main");
+	git("switch", "-qc", "feat/a");
+	writeFileSync(join(projectDir, "a.ts"), "export const a = 1;\n");
+	git("add", "-A");
+	git("commit", "-qm", "feat: a");
+	const env: HookEnv = { root, projectDir, stateDir: temp("hooks-state-"), runsRoot: temp("hooks-runs-"), reviewsRoot: temp("hooks-reviews-"), watchRoot: temp("hooks-watch-") };
+	const call = (input: HookInput) => handle({ session_id: "s", cwd: projectDir, ...input }, env);
+	call({ hook_event_name: "SessionStart", source: "startup" });
+	let n = 0;
+	const bash = (command: string) => call({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command } });
+	/** A passing run of `command`, as Claude Code reports a call: PreToolUse, then PostToolUse. */
+	const ran = (command: string) => {
+		const tool_use_id = `r${++n}`;
+		call({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command }, tool_use_id });
+		call({ hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command }, tool_use_id });
+	};
+	const edit = (file: string, content: string) => {
+		writeFileSync(join(projectDir, file), content);
+		call({ hook_event_name: "PostToolUse", tool_name: "Edit", tool_input: { file_path: join(projectDir, file) } });
+	};
+	return { projectDir, env, git, call, bash, ran, edit };
+}
+const PUSH = "git push -u origin feat/a";
+
+test("checks: ci — Stop doesn't send the agent back for unverified edits; checks: local still does", () => {
+	const ci = modeProject({ checks: "ci" }, { commands: ["npm test"] });
+	ci.edit("a.ts", "export const a = 2;\n");
+	assert.equal(ci.call({ hook_event_name: "Stop" }).output?.decision, undefined);
+	const local = modeProject({}, { commands: ["npm test"] });
+	local.edit("a.ts", "export const a = 2;\n");
+	assert.equal(local.call({ hook_event_name: "Stop" }).output?.decision, "block");
+});
+
+test("checks: ci — a push needs the fast checks on the commit it sends", () => {
+	const p = modeProject({ checks: "ci" }, { commands: ["npm test", "npm run lint"], fast: ["npm run lint"] });
+	const refused = p.bash(PUSH);
+	assert.equal(decision(refused), "deny");
+	assert.match(reasonOf(refused), /--only ["']npm run lint["']/);
+	assert.doesNotMatch(reasonOf(refused), /--only ["']npm test["']/);
+	p.ran("npm run lint");
+	assert.equal(decision(p.bash(PUSH)), undefined, "the fast checks passed on HEAD's content");
+	p.edit("a.ts", "export const a = 2;\n");
+	p.git("commit", "-qam", "more");
+	assert.equal(decision(p.bash(PUSH)), "deny", "a new commit after the run");
+	const verify = `node "${join(root, "scripts", "verify.ts")}"`;
+	p.call({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: verify }, tool_use_id: "v1" });
+	writeRun(p.projectDir, { ok: true, commands: ["npm test", "npm run lint"], startedAt: Date.now(), finishedAt: Date.now() }, p.env.runsRoot);
+	p.call({ hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: verify }, tool_use_id: "v1" });
+	assert.equal(decision(p.bash(PUSH)), undefined, "a full run counts for the fast tier too");
+});
+
+test("checks: ci — the prompt's PR push needs a PR watcher before Stop", () => {
+	const p = modeProject({ checks: "ci" }, { commands: ["npm run lint"] });
+	// The PR feedback gate reads only repositories whose remote is on GitHub.
+	p.git("remote", "set-url", "origin", "git@github.com:o/r.git");
+	// The PR's head is in the repository the branch is pushed to (o/r), as collectPrState checks in a real checkout.
+	const response = prResponse([]) as { data: { repository: { pullRequests: { nodes: Array<Record<string, unknown>> }; pullRequest: Record<string, unknown> } } };
+	for (const node of [...response.data.repository.pullRequests.nodes, response.data.repository.pullRequest]) Object.assign(node, { isCrossRepository: false, headRepositoryOwner: { login: "o" }, headRepository: { nameWithOwner: "o/r" }, headRefName: "feat/a" });
+	const fake = fakeGh(response);
+	p.env.gh = fake.gh;
+	const pushed = () => p.call({ hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: PUSH }, tool_use_id: `p${Math.random()}` });
+	const stop = () => p.call({ hook_event_name: "Stop" });
+	pushed();
+	const first = stop();
+	assert.equal(first.output?.decision, "block");
+	assert.match(String(first.output?.reason), /pr-watch\.ts/);
+	for (const [record, settled] of [
+		[{ pr: 48, head: "abc123", event: "ready" as const, pid: 1, at: 1 }, true],
+		[{ pr: 48, head: "old999", event: "ready" as const, pid: 1, at: 1 }, false],
+		[{ pr: 48, head: "abc123", pid: process.pid, at: 1 }, true],
+	] as const) {
+		p.call({ hook_event_name: "UserPromptSubmit", prompt: "go on" });
+		pushed();
+		writeWatchRecord(p.projectDir, record, p.env.watchRoot);
+		assert.equal(stop().output?.decision === "block", !settled, JSON.stringify(record));
+	}
+});
+
+test("review: server — a PR needs no Yes; landing on the base still does", () => {
+	const p = modeProject({ review: "server" });
+	assert.equal(decision(p.bash("gh pr create --fill")), undefined);
+	assert.equal(decision(p.bash("git push origin feat/a:main")), "deny");
+});
+
+test("checks: ci — a reviewer dispatch owes only the fast commands", () => {
+	const p = modeProject({ checks: "ci" }, { commands: ["npm test", "npm run lint"], fast: ["npm run lint"] });
+	p.edit("a.ts", "export const a = 2;\n");
+	const refused = p.call({ hook_event_name: "PreToolUse", tool_name: "Agent", tool_input: { subagent_type: "eng-kit:reviewer", prompt: "Review." } });
+	assert.equal(decision(refused), "deny");
+	assert.match(reasonOf(refused), /`npm run lint`/);
+	assert.doesNotMatch(reasonOf(refused), /`npm test`/);
+});
+
+test("checks: ci — in a folder of repositories the folder's mode judges a repository's push", () => {
+	const ws = temp("hooks-modes-ws-");
+	mkdirSync(join(ws, ".claude"));
+	writeFileSync(join(ws, ".claude", "guard.json"), JSON.stringify({ checks: "ci" }));
+	writeFileSync(join(ws, ".claude", "verify.json"), JSON.stringify({ commands: ["npm run lint"] }));
+	const a = join(ws, "a");
+	const remote = temp("hooks-modes-ws-remote-");
+	spawnSync("git", ["init", "-q", "--bare", "-b", "main"], { cwd: remote });
+	mkdirSync(a);
+	const git = (...args: string[]) => spawnSync("git", args, { cwd: a, encoding: "utf8" }).stdout.trim();
+	git("init", "-q", "-b", "main");
+	git("config", "user.email", "t@example.com");
+	git("config", "user.name", "t");
+	mkdirSync(join(a, ".claude"));
+	writeFileSync(join(a, ".claude", "guard.json"), JSON.stringify({ checks: "local" }));
+	writeFileSync(join(a, "README.md"), "x\n");
+	git("add", "-A");
+	git("commit", "-qm", "init");
+	git("remote", "add", "origin", remote);
+	git("push", "-q", "origin", "main");
+	git("switch", "-qc", "feat/x");
+	const env: HookEnv = { root, projectDir: ws, stateDir: temp("hooks-state-"), runsRoot: temp("hooks-runs-"), reviewsRoot: temp("hooks-reviews-"), watchRoot: temp("hooks-watch-") };
+	const call = (input: HookInput) => handle({ session_id: "s", cwd: ws, ...input }, env);
+	call({ hook_event_name: "SessionStart", source: "startup" });
+	const pushed = call({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "cd a && git push -u origin feat/x" } });
+	assert.equal(decision(pushed), "deny", "the folder's checks: ci applies to a's push");
+	assert.match(reasonOf(pushed), /Fast checks/);
+});
+
+test("checks: ci with no commands configured — a push passes, and a notice says so once", () => {
+	const p = modeProject({ checks: "ci" });
+	const first = p.bash(PUSH);
+	assert.equal(decision(first), undefined);
+	assert.match(String(first.warning), /no verification commands/);
+	assert.doesNotMatch(String(p.bash(PUSH).warning ?? ""), /no verification commands/, "once");
 });

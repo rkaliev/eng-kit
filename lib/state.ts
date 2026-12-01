@@ -57,6 +57,12 @@ export interface SessionState {
 	prFeedbackNoted?: string;
 	/** The content key (lib/worktree.ts `contentKey`) of the tree the state last turned verified on; edits back to it are verified. */
 	verifiedKey?: string;
+	/** The content key, with the fast commands, of the tree a passing run of every fast command checked (`checks: "ci"`). */
+	fastKey?: string;
+	/** A push under `checks: "ci"` was told that no verification commands are configured. */
+	fastNoticed?: boolean;
+	/** The PR heads this session was already sent back to watch (`checks: "ci"` / `review: "server"`). */
+	prWatchAsked?: string;
 }
 
 /** What the verify script records about its own run, so a piped call still proves the result. */
@@ -125,6 +131,9 @@ export function loadState(dir: string, sessionId: string): SessionState {
 			prFeedbackSent: typeof raw.prFeedbackSent === "string" ? raw.prFeedbackSent : undefined,
 			prFeedbackNoted: typeof raw.prFeedbackNoted === "string" ? raw.prFeedbackNoted : undefined,
 			verifiedKey: typeof raw.verifiedKey === "string" ? raw.verifiedKey : undefined,
+			fastKey: typeof raw.fastKey === "string" ? raw.fastKey : undefined,
+			fastNoticed: raw.fastNoticed === true ? true : undefined,
+			prWatchAsked: typeof raw.prWatchAsked === "string" ? raw.prWatchAsked : undefined,
 		};
 	} catch {
 		return { ...EMPTY, green: [], edited: [], slowParts: [], pending: {} };
