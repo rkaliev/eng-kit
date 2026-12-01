@@ -3061,12 +3061,13 @@ test("checks: ci — the prompt's PR push needs a PR watcher before Stop", () =>
 	assert.match(String(first.output?.reason), /pr-watch\.ts/);
 	assert.match(String(first.output?.reason), /pr-watch\.ts" --repo "[^"]+" --pr 48 --checks ci --review local`/, "an exact command per PR, with the session's modes");
 	for (const [record, settled] of [
-		[{ pr: 48, head: "abc123", event: "ready" as const, pid: 1, at: 1 }, true],
-		[{ pr: 48, head: "old999", event: "ready" as const, pid: 1, at: 1 }, false],
-		[{ pr: 49, head: "abc123", event: "ready" as const, pid: 1, at: 1 }, false],
-		[{ pr: 48, head: "abc123", pid: process.pid, at: Date.now() }, true],
-		[{ pr: 48, head: "old999", pid: process.pid, at: Date.now() }, true],
-		[{ pr: 48, head: "abc123", pid: process.pid, at: Date.now() - 10 * 60_000 }, false],
+		[{ pr: 48, head: "abc123", event: "ready" as const, pid: 1, at: 1, modes: "ci/local/" }, true],
+		[{ pr: 48, head: "old999", event: "ready" as const, pid: 1, at: 1, modes: "ci/local/" }, false],
+		[{ pr: 49, head: "abc123", event: "ready" as const, pid: 1, at: 1, modes: "ci/local/" }, false],
+		[{ pr: 48, head: "abc123", pid: process.pid, at: Date.now(), modes: "ci/local/" }, true],
+		[{ pr: 48, head: "old999", pid: process.pid, at: Date.now(), modes: "ci/local/" }, true],
+		[{ pr: 48, head: "abc123", pid: process.pid, at: Date.now() - 10 * 60_000, modes: "ci/local/" }, false],
+		[{ pr: 48, head: "abc123", event: "ready" as const, pid: 1, at: 1, modes: "local/local/" }, false],
 	] as const) {
 		p.call({ hook_event_name: "UserPromptSubmit", prompt: "go on" });
 		pushed();
@@ -3117,6 +3118,40 @@ test("checks: ci — in a folder of repositories the folder's mode judges a repo
 	const pushed = call({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "cd a && git push -u origin feat/x" } });
 	assert.equal(decision(pushed), "deny", "the folder's checks: ci applies to a's push");
 	assert.match(reasonOf(pushed), /Fast checks/);
+	// a's pushed commit is the one judged (round 2, Q6): the fast run in the folder covers it, a new commit in a doesn't.
+	call({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "npm run lint" }, tool_use_id: "l1" });
+	call({ hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: "npm run lint" }, tool_use_id: "l1" });
+	assert.doesNotMatch(reasonOf(call({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "cd a && git push -u origin feat/x" } })), /Fast checks/);
+	writeFileSync(join(a, "x.ts"), "export const x = 1;\n");
+	git("add", "-A");
+	git("commit", "-qm", "x");
+	assert.match(reasonOf(call({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "cd a && git push -u origin feat/x" } })), /Fast checks: [0-9a-f]{7} goes to the remote once/);
+	// The watch in a folder of repositories: the send-back names a, and a record for a with the session's modes settles it.
+	git("remote", "set-url", "origin", "git@github.com:o/r.git");
+	const response = prResponse([]) as { data: { repository: { pullRequests: { nodes: Array<Record<string, unknown>> }; pullRequest: Record<string, unknown> } } };
+	for (const node of [...response.data.repository.pullRequests.nodes, response.data.repository.pullRequest]) Object.assign(node, { isCrossRepository: false, headRepositoryOwner: { login: "o" }, headRepository: { nameWithOwner: "o/r" }, headRefName: "feat/x" });
+	env.gh = fakeGh(response).gh;
+	call({ hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: "cd a && git push -u origin feat/x" }, tool_use_id: "w1" });
+	const stop = call({ hook_event_name: "Stop" });
+	assert.match(String(stop.output?.reason), new RegExp(`--repo "${a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}" --pr 48 --checks ci --review local`));
+	call({ hook_event_name: "UserPromptSubmit", prompt: "go on" });
+	call({ hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: "cd a && git push -u origin feat/x" }, tool_use_id: "w2" });
+	writeWatchRecord(a, { pr: 48, head: "abc123", event: "ready", pid: 1, at: 1, modes: "ci/local/" }, env.watchRoot);
+	assert.equal(call({ hook_event_name: "Stop" }).output?.decision, undefined, "a's record settles it");
+});
+
+test("checks: ci — a landing on the base needs every check on the commit, even with a Yes (round 2 decision)", () => {
+	const p = modeProject({ checks: "ci" }, { commands: ["npm test", "npm run lint"], fast: ["npm run lint"] });
+	recordVerdict(p.projectDir, p.git("rev-parse", "HEAD"), "Yes", { promptId: "p1", run: "r1" }, p.env.reviewsRoot, { base: p.git("rev-parse", "main") });
+	p.ran("npm run lint");
+	const base = p.bash("git push origin feat/a:main");
+	assert.equal(decision(base), "deny");
+	assert.match(reasonOf(base), /lands on the base once the checks pass on it/);
+	const verify = `node "${join(root, "scripts", "verify.ts")}"`;
+	p.call({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: verify }, tool_use_id: "v1" });
+	writeRun(p.projectDir, { ok: true, commands: ["npm test", "npm run lint"], startedAt: Date.now(), finishedAt: Date.now() }, p.env.runsRoot);
+	p.call({ hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: verify }, tool_use_id: "v1" });
+	assert.notEqual(decision(p.bash("git push origin feat/a:main")), "deny");
 });
 
 test("checks: ci with no commands configured — a push passes, and a notice says so once", () => {
@@ -3124,6 +3159,9 @@ test("checks: ci with no commands configured — a push passes, and a notice say
 	const first = p.bash(PUSH);
 	assert.equal(decision(first), undefined);
 	assert.match(String(first.output?.systemMessage), /no verification commands/, "where the user sees it");
+	const chained = p.bash("git commit -qam x && git push");
+	assert.notEqual(decision(chained), "deny", "nothing to check: a chained push isn't refused (round 2, Q12); it asks as any such push does");
+	assert.doesNotMatch(reasonOf(chained), /Fast checks/);
 	assert.doesNotMatch(String(p.bash(PUSH).output?.systemMessage ?? ""), /no verification commands/, "once");
 });
 

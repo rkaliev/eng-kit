@@ -20,7 +20,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, posix, relative, resolve } from "node:path";
 import { readProjectJson } from "./config.ts";
 import { checkFeedback, feedbackConfig, MAX_CHECKED } from "./pr-feedback.ts";
-import { readWatchRecord, watchSettled } from "./pr-watch.ts";
+import { modesKey, readWatchRecord, watchSettled } from "./pr-watch.ts";
 import { approvalReminder, taskFileReminders, taskFileWarning } from "./approvals.ts";
 import { commandMatches, commandsUnder, owedCommands, resolveFastCommands, resolveIgnore, resolveVerifyCommands, resolveVerifyPaths, UNKNOWN_FILE } from "./commands.ts";
 import { checkCommand, checkPath, otherReadings, ownBranchPush, tokenize, type GuardConfig, type GuardDecision } from "./patterns.ts";
@@ -239,17 +239,20 @@ function preToolUse(input: HookInput, env: HookEnv): HookResult {
 		const modes = loadGuardConfig(env.projectDir).config;
 		if (decision.action !== "block" && config.reviewGate !== false) {
 			const waived = (checkout: string) => scope.repos.get(repoIn(scope, checkout) ?? "")?.reviewGate === false;
-			const options = { missing: "block" as const, waiver: 'one commit by typing /eng-kit:waive-review, which then asks at its landing; or entirely with "reviewGate": false in .claude/guard.json', verify: resolveVerifyCommands(env.projectDir, { detect: false }).commands, waived, workspace: scope.repos.size > 0, powershell, repoOf: (dir: string) => repoIn(scope, dir), verifiedAt: (where: string, sha: string) => verifiedAt(env, input.session_id ?? "", where, sha), prWithoutYes: modes.review === "server" || modes.checks === "ci" };
+			const options = { missing: "block" as const, waiver: 'one commit by typing /eng-kit:waive-review, which then asks at its landing; or entirely with "reviewGate": false in .claude/guard.json', verify: resolveVerifyCommands(env.projectDir, { detect: false }).commands, waived, workspace: scope.repos.size > 0, powershell, repoOf: (dir: string) => repoIn(scope, dir), verifiedAt: (where: string, sha: string) => verifiedAt(env, input.session_id ?? "", where, sha), prWithoutYes: modes.review === "server" || modes.checks === "ci", baseChecks: modes.checks === "ci" ? (where: string, sha: string) => sentAt(env, input.session_id ?? "", where, sha, false) : undefined };
 			decision = checkReview(command, cwd, env.projectDir, options, env.reviewsRoot) ?? decision;
 		}
 		// The gate modes check the commit a push or a new PR sends: the fast tier under checks: ci, every check under
 		// review: server alone (the server reviews, but nothing unchecked leaves).
 		if (decision.action !== "block" && (modes.checks === "ci" || modes.review === "server")) {
 			const ci = modes.checks === "ci";
-			const { commands } = resolveVerifyCommands(env.projectDir);
+			const { commands, error } = resolveVerifyCommands(env.projectDir);
 			const tier = ci ? resolveFastCommands(env.projectDir, commands).fast : commands;
 			const sessionId = input.session_id ?? "";
-			const gate = checkFastLanding(command, cwd, {
+			const ignore = resolveIgnore(env.projectDir);
+			// With nothing to check, there is no sent commit to judge (the verify gate's rule).
+			const gate = commands.length === 0 && !error ? undefined : checkFastLanding(command, cwd, {
+				keyed: (where, path) => !ignoredPath(env.projectDir, relative(env.projectDir, join(where, path)).replaceAll("\\", "/"), ignore),
 				fastAt: (where, sha) => sentAt(env, sessionId, where, sha, ci),
 				verifyLine: `\`${verifyLine(env.root, commands, tier)}\` as a command of its own`,
 				label: ci ? "Fast checks" : "Checks",
@@ -1226,7 +1229,7 @@ function prFeedbackGate(env: HookEnv, state: SessionState, started: number): { r
 		};
 		// Without the feedback gate's notes, facts the watch requirement couldn't collect are still the user's to know.
 		if (!feedback) notes.push(...found.errors.map((e) => `PR watch not checked: ${e}`));
-		const unwatched = (found.prs ?? []).filter((p) => p.head !== null && !watchSettled(readWatchRecord(p.dir, p.pr, env.watchRoot), p.head, alive));
+		const unwatched = (found.prs ?? []).filter((p) => p.head !== null && !watchSettled(readWatchRecord(p.dir, p.pr, env.watchRoot), p.head, alive, Date.now(), modesKey({ checks: guard.checks ?? "local", review: guard.review ?? "local", reviewCheck: guard.reviewCheck })));
 		// A GitLab repository with merge request pipelines: the prompt's pushes there need `glab ci status --live` after them.
 		const mrs = gitlabUnwatched(touched, state.mrWatched ?? []);
 		const key = [...unwatched.map((p) => `${p.pr}@${p.head}`), ...mrs.map((m) => `mr:${m.dir}@${m.branch ?? ""}`)].sort().join(",");
