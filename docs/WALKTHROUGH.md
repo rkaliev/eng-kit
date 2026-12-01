@@ -64,7 +64,7 @@ If there is no CLAUDE.md yet, the agent offers to build it from the code.
 
 The plan goes into the `## Plan` section of the same task file, and `Base:` records the commit it was written from. The plan is small tasks with `- [ ]` checkboxes, each with the exact files and the tests that prove it's done. At the end there is a "Post-implementation" block: which documentation the change will make stale (README, docs, CHANGELOG, CLAUDE.md) and what to update in it. Then the agent asks how to execute and recommends one of the options:
 - **inline**: in this same session, cheaper;
-- **subagent per task**: a fresh `implementer` agent for each task plus a check by the `reviewer` agent; more expensive, but more reliable.
+- **subagent per task**: a fresh `implementer` agent for each task, and one `reviewer` check of the whole branch at the end, as inline; more expensive, but each task starts from a clean context.
 
 This is the second approval: on your "yes" the status becomes `plan approved` and the file is committed again.
 
