@@ -2963,3 +2963,10 @@ test("review gate: in a folder of repositories a Yes carries in its own reposito
 	assert.equal(readReviews(join(projectDir, "a"), reviewsRoot).filter((r) => r.sha === a("rev-parse", "HEAD")).length, 1, "recorded in a's store");
 	assert.equal(pr("b"), "deny", "b has no Yes of its own: nothing carries from a");
 });
+
+test("guard config: an unknown gate mode is reported once in the hook's warning and counts as local", () => {
+	const { call } = setup({ ".claude/guard.json": JSON.stringify({ checks: "x", review: "server", reviewCheck: "AI review" }) });
+	const read = call({ hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path: "README.md" } });
+	assert.match(String(read.warning), /"checks" must be one of "local", "ci"; it counts as "local"/);
+	assert.doesNotMatch(String(read.warning), /"review"/, "a known value isn't reported");
+});

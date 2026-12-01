@@ -23,6 +23,7 @@ import { approvalReminder, taskFileReminders, taskFileWarning } from "./approval
 import { commandMatches, commandsUnder, owedCommands, resolveIgnore, resolveVerifyCommands, resolveVerifyPaths, UNKNOWN_FILE } from "./commands.ts";
 import { checkCommand, checkPath, otherReadings, ownBranchPush, tokenize, type GuardConfig, type GuardDecision } from "./patterns.ts";
 import { type VerifiedAt, branchRounds, checkGateFiles, checkReview, checkReviewDispatch, checkReviewerCommand, checkWaiverLaunch, parseReview, recordReview, notePr, recordVerdict, reviewedHead, settlePr, holdBack, touchedPrs, waiveReview } from "./reviews.ts";
+import { resolveModes } from "./modes.ts";
 import { canonical, projectRepos } from "./repos.ts";
 import { guardBaseline, guardScope, hooksPaths, repoIn, scopedConfig, scopedPath, strictest, type GuardBaseline } from "./scope.ts";
 import { heredocs, stripRedirects } from "./shell.ts";
@@ -376,6 +377,8 @@ function sessionBaseline(env: HookEnv, sessionId: string): GuardBaseline {
 function loadGuardConfig(projectDir: string, label = GUARD_FILE): { config: GuardConfig; warnings: string[] } {
 	const raw = readProjectJson<GuardConfig>(projectDir, "guard");
 	const warnings = raw.error ? [`Guard config ignored: ${raw.error}`] : [];
+	const modes = resolveModes(raw as Record<string, unknown>);
+	for (const problem of modes.problems) warnings.push(`Guard: ${label}: ${problem}`);
 	const regexes = (value: unknown) =>
 		strings(value).filter((source) => {
 			try {
@@ -396,6 +399,9 @@ function loadGuardConfig(projectDir: string, label = GUARD_FILE): { config: Guar
 			workDocs: Array.isArray(raw.workDocs) ? strings(raw.workDocs) : undefined,
 			reviewGate: raw.reviewGate !== false,
 			prFeedback: raw.prFeedback === undefined ? undefined : feedbackConfig(raw.prFeedback),
+			checks: modes.checks,
+			review: modes.review,
+			reviewCheck: modes.reviewCheck,
 		},
 		warnings,
 	};

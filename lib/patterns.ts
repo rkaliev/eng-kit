@@ -1,3 +1,4 @@
+import type { ChecksMode, ReviewMode } from "./modes.ts";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { realpathSync } from "node:fs";
@@ -27,6 +28,10 @@ export interface GuardConfig {
 	workDocs?: string[];
 	/** Code reaches the base branch only with a passing reviewer verdict for it. `false` turns the check off. */
 	reviewGate?: boolean;
+	/** The gate modes (lib/modes.ts); absent means "local". */
+	checks?: ChecksMode;
+	review?: ReviewMode;
+	reviewCheck?: string;
 	/** The PR feedback gate (lib/pr-feedback.ts): `enabled: false` turns it off; `ignore` drops items by author and/or text pattern. */
 	prFeedback?: { enabled?: boolean; ignore?: Array<{ author?: string; pattern?: string }> };
 	/** The file this config was read from, as the reasons name it (default `.claude/guard.json`). */
