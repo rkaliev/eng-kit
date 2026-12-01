@@ -1230,7 +1230,7 @@ function prFeedbackGate(env: HookEnv, state: SessionState, started: number): { r
 		// Without the feedback gate's notes, facts the watch requirement couldn't collect are still the user's to know.
 		if (!feedback) notes.push(...found.errors.map((e) => `PR watch not checked: ${e}`));
 		const unwatched = (found.prs ?? []).filter((p) => p.head !== null && !watchSettled(readWatchRecord(p.dir, p.pr, env.watchRoot), p.head, alive, Date.now(), modesKey({ checks: guard.checks ?? "local", review: guard.review ?? "local", reviewCheck: guard.reviewCheck })));
-		// A GitLab repository with merge request pipelines: the prompt's pushes there need `glab ci status --live` after them.
+		// A GitLab repository with a `.gitlab-ci.yml`: the prompt's pushes there (not to the base) need `glab ci status --live` after them.
 		const mrs = gitlabUnwatched(touched, state.mrWatched ?? []);
 		const key = [...unwatched.map((p) => `${p.pr}@${p.head}`), ...mrs.map((m) => `mr:${m.dir}@${m.branch ?? ""}`)].sort().join(",");
 		// Once per set of unwatched heads in a prompt: the next Stop for the same set tells the user instead.
