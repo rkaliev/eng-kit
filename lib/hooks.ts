@@ -15,6 +15,7 @@
  * - UserPromptSubmit: re-arms the gates for the new prompt, and records the user's waive-review command.
  */
 import { spawnSync } from "node:child_process";
+import { prTriggered } from "./ci.ts";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, posix, relative, resolve } from "node:path";
 import { readProjectJson } from "./config.ts";
@@ -119,7 +120,7 @@ export function handle(input: HookInput, env: HookEnv): HookResult {
 		case "SessionStart":
 			return sessionStart(input, env);
 		case "PreToolUse":
-			return preToolUse(input, env);
+			return withConfigNote(preToolUse(input, env), input, env);
 		case "PostToolUse":
 		case "PostToolUseFailure":
 			return postToolUse(input, env);
@@ -175,6 +176,8 @@ const SNAPSHOT_BUDGET_MS = 2000;
 function preToolUse(input: HookInput, env: HookEnv): HookResult {
 	const started = Date.now();
 	const warnings: string[] = [];
+	/** One-time news for the user, sent as a `systemMessage`. */
+	let notice: string | undefined;
 	const tool = input.tool_name ?? "";
 	// A read is judged by the session folder's secret rules alone: the session state and the repositories only matter to
 	// shell calls and edits.
@@ -239,14 +242,25 @@ function preToolUse(input: HookInput, env: HookEnv): HookResult {
 			const options = { missing: "block" as const, waiver: 'one commit by typing /eng-kit:waive-review, which then asks at its landing; or entirely with "reviewGate": false in .claude/guard.json', verify: resolveVerifyCommands(env.projectDir, { detect: false }).commands, waived, workspace: scope.repos.size > 0, powershell, repoOf: (dir: string) => repoIn(scope, dir), verifiedAt: (where: string, sha: string) => verifiedAt(env, input.session_id ?? "", where, sha), prWithoutYes: modes.review === "server" || modes.checks === "ci" };
 			decision = checkReview(command, cwd, env.projectDir, options, env.reviewsRoot) ?? decision;
 		}
-		if (decision.action !== "block" && modes.checks === "ci") {
+		// The gate modes check the commit a push or a new PR sends: the fast tier under checks: ci, every check under
+		// review: server alone (the server reviews, but nothing unchecked leaves).
+		if (decision.action !== "block" && (modes.checks === "ci" || modes.review === "server")) {
+			const ci = modes.checks === "ci";
 			const { commands } = resolveVerifyCommands(env.projectDir);
-			const { fast } = resolveFastCommands(env.projectDir, commands);
+			const tier = ci ? resolveFastCommands(env.projectDir, commands).fast : commands;
 			const sessionId = input.session_id ?? "";
-			const fastGate = checkFastLanding(command, cwd, env.projectDir, { fastAt: (where, sha) => fastAt(env, sessionId, where, sha), verifyLine: `\`${verifyLine(env.root, commands, fast)}\` as a command of its own`, powershell });
-			if (fastGate) decision = fastGate;
+			const gate = checkFastLanding(command, cwd, {
+				fastAt: (where, sha) => sentAt(env, sessionId, where, sha, ci),
+				verifyLine: `\`${verifyLine(env.root, commands, tier)}\` as a command of its own`,
+				label: ci ? "Fast checks" : "Checks",
+				rest: ci ? " CI runs the rest." : "",
+				verify: resolveVerifyCommands(env.projectDir, { detect: false }).commands,
+				powershell,
+			});
+			if (gate?.action === "block" || (gate && decision.action === "allow")) decision = gate;
+			else if (gate) decision = { action: "confirm", reason: `${decision.reason} Also: ${gate.reason}` };
 			else if (commands.length === 0 && SENDS.test(command) && !session.fastNoticed) {
-				warnings.push("eng-kit: checks: ci, but no verification commands are configured here, so a push is checked by nothing locally; CI decides.");
+				notice = `eng-kit: ${ci ? "checks: ci" : "review: server"}, but no verification commands are configured here, so a push is checked by nothing locally.`;
 				bestEffort(() => saveState(env.stateDir, sessionId, { ...loadState(env.stateDir, sessionId), fastNoticed: true }));
 			}
 		}
@@ -268,7 +282,8 @@ function preToolUse(input: HookInput, env: HookEnv): HookResult {
 		const call = { id: input.tool_use_id, at: Date.now() };
 		bestEffort(() => saveState(env.stateDir, sessionId, { ...loadState(env.stateDir, sessionId), verifyCall: call }));
 	}
-	return respondTo(decision, warnings);
+	const result = respondTo(decision, warnings);
+	return notice ? noted(result, notice) : result;
 }
 
 /**
@@ -318,12 +333,16 @@ function verifiedAt(env: HookEnv, sessionId: string, where: string, sha: string)
 	return contentAt(env, sessionId, where, sha, commands, (s) => s.verifiedKey, `the checks pass on it: run \`${verifyScriptCommand(env.root)}\` as a command of its own`);
 }
 
-/** `verifiedAt` for the fast tier (`checks: "ci"`): the fast commands and the key a passing run of them stored. */
-function fastAt(env: HookEnv, sessionId: string, where: string, sha: string): ReturnType<VerifiedAt> {
+/**
+ * Whether the checks the gate modes ask for passed on commit `sha`: the fast tier (`fastKey`) under `checks: "ci"`, every
+ * check (`verifiedKey`) otherwise. No commands at all: nothing to check (`true`); unreadable ones: `cannot`, which asks.
+ */
+function sentAt(env: HookEnv, sessionId: string, where: string, sha: string, ci: boolean): ReturnType<VerifiedAt> {
 	const { commands, error } = resolveVerifyCommands(env.projectDir);
-	if (error || commands.length === 0) return { cannot: "no verification commands can be read here" };
-	const { fast } = resolveFastCommands(env.projectDir, commands);
-	return contentAt(env, sessionId, where, sha, fast, (s) => s.fastKey, "the fast checks pass on it");
+	if (error) return { cannot: `the verification commands can't be read (${error})` };
+	if (commands.length === 0) return true;
+	if (!ci) return contentAt(env, sessionId, where, sha, commands, (s) => s.verifiedKey, "the checks pass on it");
+	return contentAt(env, sessionId, where, sha, resolveFastCommands(env.projectDir, commands).fast, (s) => s.fastKey, "the fast checks pass on it");
 }
 
 /** Whether `key(state)` is the content key of commit `sha` with `commands`. */
@@ -406,12 +425,39 @@ function sessionBaseline(env: HookEnv, sessionId: string): GuardBaseline {
 	return loadState(env.stateDir, sessionId).guardBaseline ?? {};
 }
 
+/**
+ * The gate-mode config problems (the session folder's guard.json modes and verify.json `fast`), told to the user once
+ * per session in a `systemMessage` on the first tool call that meets them, and again only when they change.
+ */
+function withConfigNote(result: HookResult, input: HookInput, env: HookEnv): HookResult {
+	try {
+		const sessionId = input.session_id ?? "";
+		const raw = readProjectJson<GuardConfig>(env.projectDir, "guard");
+		const problems = raw.error ? [] : resolveModes(raw as Record<string, unknown>).problems.map((p) => `${GUARD_FILE}: ${p}`);
+		const { commands, error } = resolveVerifyCommands(env.projectDir);
+		if (!error) problems.push(...resolveFastCommands(env.projectDir, commands).problems.map((p) => `.claude/verify.json: ${p}`));
+		const text = problems.join("; ");
+		const state = loadState(env.stateDir, sessionId);
+		if ((state.configNoted ?? "") === text) return result;
+		saveState(env.stateDir, sessionId, { ...state, configNoted: text });
+		return text ? noted(result, `eng-kit gate modes: ${text}.`) : result;
+	} catch {
+		return result;
+	}
+}
+
+/** `result` with `message` added to what the user sees (`systemMessage`). */
+function noted(result: HookResult, message: string): HookResult {
+	const output = result.output ?? {};
+	const before = typeof output.systemMessage === "string" ? `${output.systemMessage}\n` : "";
+	return { ...result, output: { ...output, systemMessage: `${before}${message}` } };
+}
+
 /** A root's guard config; `label` names its file in warnings. */
 function loadGuardConfig(projectDir: string, label = GUARD_FILE): { config: GuardConfig; warnings: string[] } {
 	const raw = readProjectJson<GuardConfig>(projectDir, "guard");
 	const warnings = raw.error ? [`Guard config ignored: ${raw.error}`] : [];
 	const modes = resolveModes(raw as Record<string, unknown>);
-	for (const problem of modes.problems) warnings.push(`Guard: ${label}: ${problem}`);
 	const regexes = (value: unknown) =>
 		strings(value).filter((source) => {
 			try {
@@ -480,7 +526,11 @@ function postToolUse(input: HookInput, env: HookEnv): HookResult {
 	if (input.tool_use_id) settlePr(env.projectDir, input.tool_use_id, !failed, env.reviewsRoot);
 
 	const shell = String(args.command ?? "");
-	if (!failed) notePrTouched(env, sessionId, touchedPrs(shell, input.cwd || env.projectDir));
+	if (!failed) {
+		const touched = touchedPrs(shell, input.cwd || env.projectDir);
+		notePrTouched(env, sessionId, touched);
+		noteMrWatch(env, sessionId, shell, input.cwd || env.projectDir, touched);
+	}
 	const { commands } = resolveVerifyCommands(env.projectDir);
 	// Files this command changed, whatever wrote them (a failed or background command may have written too). Only a
 	// verification run that passed and did nothing else keeps its own changes (a formatter, `lint --fix`) off the count for the
@@ -596,6 +646,8 @@ function withKey(env: HookEnv, before: SessionState, after: SessionState, fresh:
 
 /** `state` with the fast tier's content key of `fresh` when `passed` covers every fast command (lib/modes.ts); else as it was. */
 function fastKeyed(env: HookEnv, state: SessionState, passed: string[], fresh: Tree | undefined, deadline?: number): SessionState {
+	// Only checks: ci reads the fast key: elsewhere it would be a second hash of the same tree on every green run.
+	if (loadGuardConfig(env.projectDir).config.checks !== "ci") return state;
 	const { fast } = resolveFastCommands(env.projectDir, resolveVerifyCommands(env.projectDir).commands);
 	if (fast.length === 0 || !fast.every((c) => passed.includes(c)) || !fresh || state.gitOff) return state;
 	const key = contentKey(env.projectDir, fresh, fast, { deadline, ignore: resolveIgnore(env.projectDir) });
@@ -900,7 +952,10 @@ function reviewerStop(input: HookInput, env: HookEnv, deadline: number): HookRes
 			// the state stays unverified: the review counts as Inconclusive, as before
 		}
 	}
-	const unverified = session.unverified && resolveVerifyCommands(env.projectDir, { detect: false }).commands.length > 0;
+	// Under checks: ci the review waits only for the fast checks (as the dispatch does): CI runs the rest on the PR.
+	const configured = resolveVerifyCommands(env.projectDir, { detect: false }).commands;
+	const owed = loadGuardConfig(env.projectDir).config.checks === "ci" ? resolveFastCommands(env.projectDir, configured).fast.filter((c) => !session.green.includes(c)) : configured;
+	const unverified = session.unverified && owed.length > 0;
 	// Every lookup of this hook run shares one deadline inside the hook's timeout, so a warning always gets out.
 	if (unverified && parsed) {
 		const held = recordVerdict(env.projectDir, parsed.sha, "Inconclusive", ids, env.reviewsRoot, { base: parsed.base, report, deadline });
@@ -1169,19 +1224,30 @@ function prFeedbackGate(env: HookEnv, state: SessionState, started: number): { r
 				return false;
 			}
 		};
+		// Without the feedback gate's notes, facts the watch requirement couldn't collect are still the user's to know.
+		if (!feedback) notes.push(...found.errors.map((e) => `PR watch not checked: ${e}`));
 		const unwatched = (found.prs ?? []).filter((p) => p.head !== null && !watchSettled(readWatchRecord(p.dir, p.pr, env.watchRoot), p.head, alive));
-		const key = unwatched.map((p) => `${p.pr}@${p.head}`).sort().join(",");
-		// Once per set of unwatched heads: the next Stop for the same heads tells the user instead.
-		if (unwatched.length > 0 && key !== state.prWatchAsked) {
+		// A GitLab repository with merge request pipelines: the prompt's pushes there need `glab ci status --live` after them.
+		const mrs = gitlabUnwatched(touched, state.mrWatched ?? []);
+		const key = [...unwatched.map((p) => `${p.pr}@${p.head}`), ...mrs.map((m) => `mr:${m.dir}@${m.branch ?? ""}`)].sort().join(",");
+		// Once per set of unwatched heads in a prompt: the next Stop for the same set tells the user instead.
+		if ((unwatched.length > 0 || mrs.length > 0) && key !== state.prWatchAsked) {
 			next.prWatchAsked = key;
 			const watcher = join(env.root, "scripts", "pr-watch.ts");
-			reasons.push(
-				`PR watch: ${unwatched.map((p) => `PR #${p.pr} (head ${p.head!.slice(0, 7)})`).join(", ")} must be followed until CI${guard.review === "server" ? " and the server review" : ""} report on the head. Run \`node "${watcher}" --repo "<repo>" --pr <number>\` in the background (run_in_background) and end your turn; its event brings you back. Handle it as git-workflow ("After a push") says.`,
-			);
-		} else if (unwatched.length > 0) notes.push(`PR watch: ${unwatched.map((p) => `PR #${p.pr}`).join(", ")} has no watcher on its head.`);
+			const modes = `--checks ${guard.checks} --review ${guard.review}${guard.reviewCheck ? ` --review-check ${shellWord(guard.reviewCheck)}` : ""}`;
+			const until = `CI${guard.review === "server" ? " and the server review" : ""} report on the head`;
+			if (unwatched.length > 0) {
+				const commands = unwatched.map((p) => `PR #${p.pr} (head ${p.head!.slice(0, 7)}): \`node "${watcher}" --repo "${p.dir}" --pr ${p.pr} ${modes}\``).join("; ");
+				reasons.push(`PR watch: these PRs must be followed until ${until}. Run each command in the background (run_in_background) and end your turn; its event brings you back. ${commands}. Handle it as git-workflow ("After a push") says.`);
+			}
+			if (mrs.length > 0) {
+				const where = mrs.map((m) => `${m.branch ?? "the branch"} in ${m.dir}`).join(", ");
+				reasons.push(`MR watch: the pipeline of ${where} must be followed until it reports. Run \`glab ci status --live\` in that repository in the background (run_in_background) and end your turn; its exit brings you back.`);
+			}
+		} else if (unwatched.length > 0 || mrs.length > 0) notes.push(`PR watch: ${[...unwatched.map((p) => `PR #${p.pr}`), ...mrs.map((m) => `${m.branch ?? "a branch"} in ${m.dir}`)].join(", ")} has no watcher on its head.`);
 	}
 	const reason = reasons.length > 0 ? reasons.join("\n\n") : undefined;
-	const text = notes.map((n) => (n.startsWith("PR watch:") ? `eng-kit ${n}` : `eng-kit PR feedback gate: ${n}`)).join("\n");
+	const text = notes.map((n) => (/^(PR|MR) watch/.test(n) ? `eng-kit ${n}` : `eng-kit PR feedback gate: ${n}`)).join("\n");
 	if (!text || text === state.prFeedbackNoted) return { reason, state: next };
 	next.prFeedbackNoted = text;
 	return { reason, note: text, state: next };
@@ -1222,9 +1288,9 @@ function recordUsage(env: HookEnv, input: HookInput, kind: "subagent" | "session
 function userPromptSubmit(input: HookInput, env: HookEnv): HookResult {
 	const sessionId = input.session_id ?? "";
 	const state = loadState(env.stateDir, sessionId);
-	if (state.reminded || state.approvalReminded || state.workDocsReminded || state.prTouched || state.prWatchAsked) {
+	if (state.reminded || state.approvalReminded || state.workDocsReminded || state.prTouched || state.prWatchAsked || state.mrWatched) {
 		// The watch requirement is per prompt: a new prompt that pushes again is asked again.
-		const { prTouched: _, prWatchAsked: __, ...rest } = state;
+		const { prTouched: _, prWatchAsked: __, mrWatched: ___, ...rest } = state;
 		saveState(env.stateDir, sessionId, { ...rest, reminded: false, approvalReminded: false, workDocsReminded: false });
 	}
 	// Only the user types a prompt: the command as Claude Code runs it (first thing in the prompt, no arguments) waives.
@@ -1236,6 +1302,43 @@ function userPromptSubmit(input: HookInput, env: HookEnv): HookResult {
 		result.problems.length > 0 ? `eng-kit review gate: ${result.problems.join("; ")}.` : undefined,
 	].filter(Boolean).join("\n");
 	return { output: { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext } } };
+}
+
+/** `glab ci status … --live`, the pipeline watch git-workflow names for GitLab (in the background, it counts at launch). */
+const GLAB_WATCH = /\bglab\s+ci\s+status\b[^\n;&|]*\s--live\b/;
+
+/**
+ * Keeps which repositories' pipelines this prompt watched after its last push there: a push forgets its repository,
+ * and a `glab ci status --live` call (run from the repository, or after `cd <dir> &&`) records it.
+ */
+function noteMrWatch(env: HookEnv, sessionId: string, shell: string, cwd: string, touched: Array<{ dir: string }>): void {
+	const pushed = new Set(touched.map((t) => topOf(t.dir)).filter((d): d is string => d !== undefined));
+	const lead = /^\s*cd\s+("[^"]+"|'[^']+'|\S+)\s*&&/.exec(shell);
+	const watched = GLAB_WATCH.test(shell) ? topOf(lead ? resolve(cwd, lead[1]!.replace(/^["']|["']$/g, "")) : cwd) : undefined;
+	if (pushed.size === 0 && watched === undefined) return;
+	const state = loadState(env.stateDir, sessionId);
+	const kept = (state.mrWatched ?? []).filter((d) => !pushed.has(d));
+	saveState(env.stateDir, sessionId, { ...state, mrWatched: watched === undefined || kept.includes(watched) ? kept : [...kept, watched] });
+}
+
+/** A folder's git top folder, or undefined outside git. */
+function topOf(dir: string): string | undefined {
+	const r = spawnSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], { encoding: "utf8", timeout: 5000 });
+	return r.status === 0 ? r.stdout.trim() : undefined;
+}
+
+/**
+ * The branches the prompt pushed in a GitLab repository whose CI runs on merge requests (not on GitHub, and
+ * `.gitlab-ci.yml` naming merge requests: lib/ci.ts `prTriggered`), with no pipeline watch after the push.
+ */
+function gitlabUnwatched(touched: Array<{ dir: string; branch?: string }>, watched: string[]): Array<{ dir: string; branch?: string }> {
+	return touched.flatMap((t) => {
+		const top = topOf(t.dir);
+		if (top === undefined || watched.includes(top)) return [];
+		const remote = spawnSync("git", ["-C", top, "remote", "get-url", "origin"], { encoding: "utf8", timeout: 5000 });
+		if (remote.status === 0 && /github\.com/i.test(remote.stdout)) return [];
+		return prTriggered(top).includes(".gitlab-ci.yml") ? [{ dir: top, branch: t.branch }] : [];
+	});
 }
 
 /** Adds the PR branches a call touched to this prompt's list, for the PR feedback gate at Stop. */

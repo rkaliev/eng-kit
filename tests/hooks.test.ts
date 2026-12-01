@@ -2965,11 +2965,14 @@ test("review gate: in a folder of repositories a Yes carries in its own reposito
 	assert.equal(pr("b"), "deny", "b has no Yes of its own: nothing carries from a");
 });
 
-test("guard config: an unknown gate mode is reported once in the hook's warning and counts as local", () => {
+test("guard config: an unknown gate mode is reported once per session, where the user sees it, and counts as local", () => {
 	const { call } = setup({ ".claude/guard.json": JSON.stringify({ checks: "x", review: "server", reviewCheck: "AI review" }) });
-	const read = call({ hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path: "README.md" } });
-	assert.match(String(read.warning), /"checks" must be one of "local", "ci"; it counts as "local"/);
-	assert.doesNotMatch(String(read.warning), /"review"/, "a known value isn't reported");
+	call({ hook_event_name: "SessionStart", source: "startup" });
+	const read = () => call({ hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path: "README.md" } });
+	const first = String(read().output?.systemMessage);
+	assert.match(first, /"checks" must be one of "local", "ci"; it counts as "local"/);
+	assert.doesNotMatch(first, /"review"/, "a known value isn't reported");
+	assert.equal(read().output?.systemMessage, undefined, "once");
 });
 
 // ---- Gate modes (0.45.0) ----
@@ -3056,10 +3059,13 @@ test("checks: ci — the prompt's PR push needs a PR watcher before Stop", () =>
 	const first = stop();
 	assert.equal(first.output?.decision, "block");
 	assert.match(String(first.output?.reason), /pr-watch\.ts/);
+	assert.match(String(first.output?.reason), /pr-watch\.ts" --repo "[^"]+" --pr 48 --checks ci --review local`/, "an exact command per PR, with the session's modes");
 	for (const [record, settled] of [
 		[{ pr: 48, head: "abc123", event: "ready" as const, pid: 1, at: 1 }, true],
 		[{ pr: 48, head: "old999", event: "ready" as const, pid: 1, at: 1 }, false],
-		[{ pr: 48, head: "abc123", pid: process.pid, at: 1 }, true],
+		[{ pr: 48, head: "abc123", pid: process.pid, at: Date.now() }, true],
+		[{ pr: 48, head: "old999", pid: process.pid, at: Date.now() }, true],
+		[{ pr: 48, head: "abc123", pid: process.pid, at: Date.now() - 10 * 60_000 }, false],
 	] as const) {
 		p.call({ hook_event_name: "UserPromptSubmit", prompt: "go on" });
 		pushed();
@@ -3116,6 +3122,86 @@ test("checks: ci with no commands configured — a push passes, and a notice say
 	const p = modeProject({ checks: "ci" });
 	const first = p.bash(PUSH);
 	assert.equal(decision(first), undefined);
-	assert.match(String(first.warning), /no verification commands/);
-	assert.doesNotMatch(String(p.bash(PUSH).warning ?? ""), /no verification commands/, "once");
+	assert.match(String(first.output?.systemMessage), /no verification commands/, "where the user sees it");
+	assert.doesNotMatch(String(p.bash(PUSH).output?.systemMessage ?? ""), /no verification commands/, "once");
+});
+
+// ---- Gate modes: review round 1 fixes ----
+
+test("checks: ci — the kit reviewer's Yes after only the fast checks counts (round 1, R1)", () => {
+	const p = modeProject({ checks: "ci" }, { commands: ["npm test", "npm run lint"], fast: ["npm run lint"] });
+	p.edit("a.ts", "export const a = 2;\n");
+	p.git("commit", "-qam", "a = 2");
+	p.ran("npm run lint");
+	const head = p.git("rev-parse", "HEAD");
+	const base = p.git("rev-parse", "main");
+	const review = p.call({ hook_event_name: "SubagentStop", agent_type: "eng-kit:reviewer", last_assistant_message: `Reviewed BASE: ${base}\nReviewed HEAD: ${head}\nReady to merge: Yes`, prompt_id: "p1", agent_id: "r1" });
+	assert.doesNotMatch(String(review.warning ?? ""), /unverified/);
+	assert.equal(readReviews(p.projectDir, p.env.reviewsRoot).find((r) => r.sha === head)?.verdict, "Yes");
+});
+
+test("checks: ci — a fast-check list that names an unknown command is reported once", () => {
+	const p = modeProject({ checks: "ci" }, { commands: ["npm test"], fast: ["npm run lnt"] });
+	const first = String(p.bash("git status").output?.systemMessage);
+	assert.match(first, /"fast" names "npm run lnt"/);
+	assert.equal(p.bash("git status").output?.systemMessage, undefined, "once");
+});
+
+test("checks: ci — an unreadable verify.json makes a push ask, naming the error (round 1, R4)", () => {
+	const p = modeProject({ checks: "ci" }, { commands: ["npm test"] });
+	writeFileSync(join(p.projectDir, ".claude", "verify.json"), '{ "commands": ["npm test"], }');
+	const pushed = p.bash(PUSH);
+	assert.equal(decision(pushed), "ask");
+	assert.match(reasonOf(pushed), /can't be read/);
+});
+
+test("review: server with checks: local — a PR push needs every check passed on the commit it sends", () => {
+	const p = modeProject({ review: "server" }, { commands: ["npm test", "npm run lint"], fast: ["npm run lint"] });
+	const refused = p.bash(PUSH);
+	assert.equal(decision(refused), "deny");
+	assert.match(reasonOf(refused), /^Guard: Checks: /);
+	p.ran("npm run lint");
+	assert.equal(decision(p.bash(PUSH)), "deny", "the fast ones aren't enough without checks: ci");
+	const verify = `node "${join(root, "scripts", "verify.ts")}"`;
+	p.call({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: verify }, tool_use_id: "v1" });
+	writeRun(p.projectDir, { ok: true, commands: ["npm test", "npm run lint"], startedAt: Date.now(), finishedAt: Date.now() }, p.env.runsRoot);
+	p.call({ hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: verify }, tool_use_id: "v1" });
+	assert.equal(decision(p.bash(PUSH)), undefined);
+});
+
+test("checks: ci — on GitLab, the prompt's MR push needs a pipeline watch (`glab ci status --live`) after it before Stop", () => {
+	const ci = 'test:\n  rules:\n    - if: $CI_PIPELINE_SOURCE == "merge_request_event"\n  script:\n    - npm run lint\n';
+	const p = modeProject({ checks: "ci" }, { commands: ["npm run lint"] }, { ".gitlab-ci.yml": ci });
+	p.git("remote", "set-url", "origin", "git@gitlab.example.com:o/r.git");
+	const post = (command: string) => p.call({ hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command }, tool_use_id: `c${Math.random()}` });
+	post(PUSH);
+	const first = p.call({ hook_event_name: "Stop" });
+	assert.equal(first.output?.decision, "block");
+	assert.match(String(first.output?.reason), /glab ci status --live/);
+	p.call({ hook_event_name: "UserPromptSubmit", prompt: "go on" });
+	post(PUSH);
+	post("glab ci status --live");
+	assert.equal(p.call({ hook_event_name: "Stop" }).output?.decision, undefined);
+	p.call({ hook_event_name: "UserPromptSubmit", prompt: "again" });
+	post("glab ci status --live");
+	post(PUSH);
+	assert.equal(p.call({ hook_event_name: "Stop" }).output?.decision, "block", "a watch before the push doesn't follow it");
+});
+
+test("checks: ci with prFeedback off — PR facts it can't collect are a note, not silence (round 1, R15)", () => {
+	const p = modeProject({ checks: "ci", prFeedback: { enabled: false } }, { commands: ["npm run lint"] });
+	p.git("remote", "set-url", "origin", "git@github.com:o/r.git");
+	p.env.gh = fakeGh({}, { code: 1, stderr: "gh: not logged in" }).gh;
+	p.call({ hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: PUSH }, tool_use_id: "p1" });
+	const stop = p.call({ hook_event_name: "Stop" });
+	assert.match(String(stop.output?.systemMessage), /PR watch not checked/);
+});
+
+test("checks: local — a green run keys no fast tier (one content hash per run, round 1 R14)", () => {
+	const p = modeProject({}, { commands: ["npm run lint"] });
+	p.ran("npm run lint");
+	assert.equal(loadState(p.env.stateDir, "s").fastKey, undefined);
+	const ci = modeProject({ checks: "ci" }, { commands: ["npm run lint"] });
+	ci.ran("npm run lint");
+	assert.equal(typeof loadState(ci.env.stateDir, "s").fastKey, "string");
 });

@@ -63,6 +63,10 @@ export interface SessionState {
 	fastNoticed?: boolean;
 	/** The PR heads this session was already sent back to watch (`checks: "ci"` / `review: "server"`). */
 	prWatchAsked?: string;
+	/** The repositories (top folders) whose pipeline this prompt watched with `glab ci status --live` after its last push there. */
+	mrWatched?: string[];
+	/** The gate-mode config problems (guard.json modes, verify.json `fast`) the user was last told about. */
+	configNoted?: string;
 }
 
 /** What the verify script records about its own run, so a piped call still proves the result. */
@@ -134,6 +138,8 @@ export function loadState(dir: string, sessionId: string): SessionState {
 			fastKey: typeof raw.fastKey === "string" ? raw.fastKey : undefined,
 			fastNoticed: raw.fastNoticed === true ? true : undefined,
 			prWatchAsked: typeof raw.prWatchAsked === "string" ? raw.prWatchAsked : undefined,
+			configNoted: typeof raw.configNoted === "string" ? raw.configNoted : undefined,
+			mrWatched: Array.isArray(raw.mrWatched) ? raw.mrWatched.filter((d): d is string => typeof d === "string") : undefined,
 		};
 	} catch {
 		return { ...EMPTY, green: [], edited: [], slowParts: [], pending: {} };
