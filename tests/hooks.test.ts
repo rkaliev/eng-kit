@@ -2780,8 +2780,10 @@ test("waive-review: only the user's own command records a waiver, for HEAD only"
 	const head = p.git("rev-parse", "HEAD");
 	const out = prompt("/eng-kit:waive-review  ").output?.hookSpecificOutput as Record<string, string> | undefined;
 	assert.equal(out?.hookEventName, "UserPromptSubmit");
-	assert.match(out!.additionalContext!, new RegExp(`Waived.*${head.slice(0, 7)}`));
-	assert.equal(decision(p.pr()), undefined, "the waived commit lands");
+	assert.match(out!.additionalContext!, new RegExp(`Waived by the user for ${head.slice(0, 7)} \\(feat/a\\)`));
+	const landing = p.pr();
+	assert.equal(decision(landing), "ask", "the waived commit lands only once the user confirms it");
+	assert.match(reasonOf(landing), new RegExp(`${head.slice(0, 7)} has no reviewer Yes: the user waived its review`));
 	writeFileSync(join(p.projectDir, "b.ts"), "export const b = 1;\n");
 	p.git("add", "-A");
 	p.git("commit", "-qm", "b");
@@ -2802,7 +2804,90 @@ test("review gate: a Yes carries to a conflict-free rebase only after the checks
 	p.git("rebase", "-q", "main");
 	const before = p.pr();
 	assert.equal(decision(before), "deny", "the rebased content isn't checked yet");
-	assert.match(reasonOf(before), /same change as .*run the checks/);
+	assert.match(reasonOf(before), /same change as [0-9a-f]{7}, whose Yes carries over once the checks pass on it: run `node "[^`]*scripts[\\/]verify\.ts"` as a command of its own/);
+	assert.doesNotMatch(reasonOf(before), /requesting-code-review/);
 	p.green();
 	assert.equal(decision(p.pr()), undefined, "checked: the Yes carries");
+});
+
+test("review gate: a new session's rebased commit carries a Yes only after a passing verify run in that session", () => {
+	const p = reviewProject();
+	p.reviewed(p.git("rev-parse", "HEAD"), "Yes", p.git("rev-parse", "main"), "p1", "a1");
+	// The user rebases in a terminal, then starts a new session.
+	p.git("switch", "-q", "main");
+	writeFileSync(join(p.projectDir, "other.ts"), "export const other = 1;\n");
+	p.git("add", "-A");
+	p.git("commit", "-qm", "other");
+	p.git("switch", "-q", "feat/a");
+	p.git("rebase", "-q", "main");
+	const fresh = (input: HookInput) => handle({ session_id: "s2", cwd: p.projectDir, ...input }, p.env);
+	fresh({ hook_event_name: "SessionStart", source: "startup" });
+	const pr = () => fresh({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "gh pr create --fill" } });
+	assert.equal(decision(pr()), "deny", "nothing in this session checked the rebased commit");
+	assert.match(reasonOf(pr()), /run `node "[^`]*verify\.ts"`/);
+	const verify = `node "${join(root, "scripts", "verify.ts")}"`;
+	fresh({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: verify }, tool_use_id: "v1" });
+	writeRun(p.projectDir, { ok: true, commands: ["npm test"], startedAt: Date.now(), finishedAt: Date.now() }, p.env.runsRoot);
+	fresh({ hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: verify }, tool_use_id: "v1" });
+	assert.equal(decision(pr()), undefined, "a passing run of every check proves this content: the Yes carries");
+});
+
+test("review gate: a project whose checks are only detected still needs them to pass before a Yes carries", () => {
+	const projectDir = gitRepo({ "package.json": JSON.stringify({ scripts: { test: "node --test" } }) });
+	const git = (...args: string[]) => spawnSync("git", args, { cwd: projectDir, encoding: "utf8" }).stdout.trim();
+	git("add", "-A");
+	git("commit", "-qm", "manifest");
+	git("switch", "-qc", "feat/a");
+	writeFileSync(join(projectDir, "a.ts"), "export const a = 1;\n");
+	git("add", "-A");
+	git("commit", "-qm", "feat: a");
+	const env: HookEnv = { root, projectDir, stateDir: temp("hooks-state-"), runsRoot: temp("hooks-runs-"), reviewsRoot: temp("hooks-reviews-") };
+	const call = (input: HookInput) => handle({ session_id: "s", cwd: projectDir, ...input }, env);
+	call({ hook_event_name: "SubagentStop", agent_type: "eng-kit:reviewer", last_assistant_message: `Reviewed BASE: ${git("rev-parse", "main")}\nReviewed HEAD: ${git("rev-parse", "HEAD")}\nReady to merge: Yes`, prompt_id: "p1", agent_id: "a1" });
+	git("commit", "-q", "--amend", "-m", "reworded");
+	const pr = call({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "gh pr create --fill" } });
+	assert.equal(decision(pr), "deny");
+	assert.match(reasonOf(pr), /the checks pass on it/);
+});
+
+test("guard: starting Claude Code or pi with waive-review is refused; other mentions aren't", () => {
+	const { call } = setup();
+	const bash = (command: string) => decision(call({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command } }));
+	for (const command of ['claude -p "/eng-kit:waive-review"', "npx claude -p '/waive-review'", 'cd x && CLAUDE=1 claude --print "/eng-kit:waive-review"', 'pi -p "/waive-review"', 'sh -c "claude -p /eng-kit:waive-review"']) {
+		assert.equal(bash(command), "deny", command);
+	}
+	for (const command of ["grep -rn waive-review skills", "claude --version", "cat skills/waive-review/SKILL.md"]) assert.notEqual(bash(command), "deny", command);
+});
+
+test("review dispatch: in a folder of repositories the rounds are the dispatching repository's", () => {
+	const projectDir = temp("hooks-ws-");
+	const reviewsRoot = temp("hooks-reviews-");
+	const repos: Record<string, (...args: string[]) => string> = {};
+	for (const name of ["a", "b"]) {
+		const dir = join(projectDir, name);
+		mkdirSync(dir);
+		const git = (...args: string[]) => spawnSync("git", args, { cwd: dir, encoding: "utf8" }).stdout.trim();
+		git("init", "-q", "-b", "main");
+		git("config", "user.email", "t@example.com");
+		git("config", "user.name", "t");
+		writeFileSync(join(dir, "README.md"), "x\n");
+		git("add", "-A");
+		git("commit", "-qm", "init");
+		git("switch", "-qc", "feat/x");
+		writeFileSync(join(dir, "x.ts"), "export const x = 1;\n");
+		git("add", "-A");
+		git("commit", "-qm", "x");
+		repos[name] = git;
+	}
+	const env: HookEnv = { root, projectDir, stateDir: temp("hooks-state-"), runsRoot: temp("hooks-runs-"), reviewsRoot };
+	const a = repos.a!;
+	const head = a("rev-parse", "HEAD");
+	recordVerdict(join(projectDir, "a"), head, "No", { promptId: "p1", run: "r1" }, reviewsRoot, { base: a("rev-parse", "main") });
+	writeFileSync(join(projectDir, "a", "x.ts"), "export const x = 2;\n");
+	a("commit", "-qam", "fix");
+	recordVerdict(join(projectDir, "a"), a("rev-parse", "HEAD"), "No", { promptId: "p2", run: "r1" }, reviewsRoot, { base: head });
+	const dispatch = (cwd: string) => decision(handle({ session_id: "s", cwd, hook_event_name: "PreToolUse", tool_name: "Agent", tool_input: { subagent_type: "eng-kit:reviewer", prompt: "Review." } }, env));
+	assert.equal(dispatch(join(projectDir, "a")), "ask", "a has two rounds");
+	assert.equal(dispatch(join(projectDir, "b")), undefined, "b's review isn't held by a's rounds");
+	assert.equal(dispatch(projectDir), "ask", "from the folder itself, any repository counts");
 });

@@ -21,7 +21,7 @@ import { checkFeedback, feedbackConfig, MAX_CHECKED } from "./pr-feedback.ts";
 import { approvalReminder, taskFileReminders, taskFileWarning } from "./approvals.ts";
 import { commandMatches, commandsUnder, owedCommands, resolveIgnore, resolveVerifyCommands, resolveVerifyPaths, UNKNOWN_FILE } from "./commands.ts";
 import { checkCommand, checkPath, otherReadings, ownBranchPush, tokenize, type GuardConfig, type GuardDecision } from "./patterns.ts";
-import { branchRounds, checkGateFiles, checkReview, checkReviewDispatch, checkReviewerCommand, parseReview, recordReview, notePr, recordVerdict, reviewedHead, settlePr, holdBack, touchedPrs, waiveReview } from "./reviews.ts";
+import { branchRounds, checkGateFiles, checkReview, checkReviewDispatch, checkReviewerCommand, checkWaiverLaunch, parseReview, recordReview, notePr, recordVerdict, reviewedHead, settlePr, holdBack, touchedPrs, waiveReview } from "./reviews.ts";
 import { canonical, projectRepos } from "./repos.ts";
 import { guardBaseline, guardScope, hooksPaths, repoIn, scopedConfig, scopedPath, strictest, type GuardBaseline } from "./scope.ts";
 import { heredocs, stripRedirects } from "./shell.ts";
@@ -224,9 +224,10 @@ function preToolUse(input: HookInput, env: HookEnv): HookResult {
 		const workspace = scope.repos.size === 0 ? undefined : { cwd, repos: [...scope.repos.keys()].map((dir) => basename(dir)), dirsFor: (repo: string) => scope.repos.get(repo)?.workDocs ?? workDocs, powershell, slow: session.slowParts };
 		if (decision.action !== "block") decision = checkWorkDocs(command, env.projectDir, workDocs, workspace) ?? decision;
 		if (decision.action !== "block") decision = checkGateFiles(command, cwd, env.projectDir, GUARD_FILE, scope.kind !== "repo", env.stateDir) ?? decision;
+		if (decision.action !== "block") decision = checkWaiverLaunch(command) ?? decision;
 		if (decision.action !== "block" && config.reviewGate !== false) {
 			const waived = (checkout: string) => scope.repos.get(repoIn(scope, checkout) ?? "")?.reviewGate === false;
-			const options = { missing: "block" as const, waiver: '"reviewGate": false in .claude/guard.json', verify: resolveVerifyCommands(env.projectDir, { detect: false }).commands, waived, workspace: scope.repos.size > 0, powershell, repoOf: (dir: string) => repoIn(scope, dir), verifiedAt: (_where: string, sha: string) => verifiedAt(env, input.session_id ?? "", sha) };
+			const options = { missing: "block" as const, waiver: 'one commit by typing /eng-kit:waive-review, which then asks at its landing; or entirely with "reviewGate": false in .claude/guard.json', verify: resolveVerifyCommands(env.projectDir, { detect: false }).commands, waived, workspace: scope.repos.size > 0, powershell, repoOf: (dir: string) => repoIn(scope, dir), verifiedAt: (_where: string, sha: string) => verifiedAt(env, input.session_id ?? "", sha) };
 			decision = checkReview(command, cwd, env.projectDir, options, env.reviewsRoot) ?? decision;
 		}
 	} else {
@@ -261,8 +262,11 @@ function reviewDispatch(input: HookInput, env: HookEnv): HookResult {
 	const { commands } = resolveVerifyCommands(env.projectDir, { detect: false });
 	const state = verifiedState(env, sessionId, commands);
 	const owed = commands.filter((c) => !state.green.includes(c));
+	// The branch under review is the checkout the agent works in; from a folder of repositories itself, any of them.
+	const where = input.cwd || env.projectDir;
 	const { kind, repos } = projectRepos(env.projectDir);
-	const dirs = kind === "workspace" ? repos.map((r) => join(env.projectDir, r)) : [input.cwd || env.projectDir];
+	const inRepo = kind === "workspace" ? repos.map((r) => join(env.projectDir, r)).find((dir) => where === dir || where.startsWith(dir + "/")) : where;
+	const dirs = inRepo !== undefined ? [inRepo] : repos.map((r) => join(env.projectDir, r));
 	const rounds = Math.max(0, ...dirs.map((dir) => branchRounds(dir, env.projectDir, env.reviewsRoot)));
 	const decision = checkReviewDispatch({ unverified: state.unverified, owed, verifyLine: `\`${verifyLine(env.root, commands, owed)}\` as a command of its own`, rounds });
 	return respondTo(decision ?? { action: "allow" }, loaded.warnings);
@@ -281,15 +285,24 @@ function verifiedState(env: HookEnv, sessionId: string, commands: string[]): Ses
 	return state;
 }
 
-/** Whether the checks passed on content equal to `sha`, with nothing changed on top of it: a Yes for the same change carries over only then. */
-function verifiedAt(env: HookEnv, sessionId: string, sha: string): boolean {
-	const commands = resolveVerifyCommands(env.projectDir, { detect: false }).commands;
+/**
+ * `true` when the checks passed on exactly `sha`'s content: it is checked out with nothing changed on top of it, and its
+ * content key is the one the last passing run of every check stored. Otherwise what must happen first, for the carry's reason.
+ */
+function verifiedAt(env: HookEnv, sessionId: string, sha: string): true | string {
+	const { commands, error } = resolveVerifyCommands(env.projectDir);
+	if (error || commands.length === 0) return "checks are configured and pass on it (none can be read here, so the Yes can't carry: review this commit)";
+	const run = `the checks pass on it: run \`${verifyScriptCommand(env.root)}\` as a command of its own`;
 	try {
 		const tracked = trackTree(env, sessionId);
-		const state = commands.length === 0 ? { ...tracked.state, unverified: false } : creditByContent(env, sessionId, tracked.state, tracked.fresh, Date.now() + KEY_BUDGET_MS);
-		return !state.unverified && tracked.fresh !== undefined && cleanAt(tracked.fresh, sha);
+		const fresh = tracked.fresh;
+		if (!fresh || !cleanAt(fresh, sha)) return `${sha.slice(0, 7)} is checked out with nothing changed on top of it (commit or stash the rest), and ${run}`;
+		const state = tracked.state;
+		if (state.unverified || state.verifiedKey === undefined || state.gitOff) return run;
+		const key = contentKey(env.projectDir, fresh, commands, { deadline: Date.now() + KEY_BUDGET_MS, ignore: resolveIgnore(env.projectDir) });
+		return key !== undefined && key === state.verifiedKey ? true : run;
 	} catch {
-		return false;
+		return run;
 	}
 }
 
@@ -467,7 +480,13 @@ function ownRun(state: SessionState, toolUseId: string | undefined, run: RunReco
 /** Credits the checks a shell call ran: the verify script by its run record, a configured command by its exit code. */
 function creditCall(env: HookEnv, sessionId: string, state: SessionState, call: { shell: string; commands: string[]; failed: boolean; isVerifyRun: boolean }, keyTree: Tree | undefined): void {
 	const { shell, commands, failed, isVerifyRun } = call;
-	if (!state.unverified) return;
+	if (!state.unverified) {
+		// Already verified (a new session starts so): a passing run of every check still proves this content, which a Yes
+		// carried across a rebase needs (`verifiedAt`).
+		const run = isVerifyRun && commands.length > 0 ? readRun(env.projectDir, env.runsRoot) : undefined;
+		if (run?.ok && Date.now() - run.finishedAt < RUN_MAX_AGE_MS && commands.every((c) => run.commands.includes(c))) saveState(env.stateDir, sessionId, keyed(env, state, keyTree));
+		return;
+	}
 	const credit = (passed: string[]) => saveState(env.stateDir, sessionId, withKey(env, state, credited(state, commands, passed), keyTree));
 
 	if (isVerifyRun) {
@@ -516,8 +535,13 @@ function isFileAt(projectDir: string, abs: string, label: string): boolean {
  */
 function withKey(env: HookEnv, before: SessionState, after: SessionState, fresh: Tree | undefined, deadline?: number): SessionState {
 	if (!before.unverified || after.unverified) return after;
-	const key = fresh && !after.gitOff ? contentKey(env.projectDir, fresh, resolveVerifyCommands(env.projectDir).commands, { deadline, ignore: resolveIgnore(env.projectDir) }) : undefined;
-	const { verifiedKey: _, ...rest } = after;
+	return keyed(env, after, fresh, deadline);
+}
+
+/** `state` with the content key of `fresh` as the verified content (none when it can't be taken). */
+function keyed(env: HookEnv, state: SessionState, fresh: Tree | undefined, deadline?: number): SessionState {
+	const key = fresh && !state.gitOff ? contentKey(env.projectDir, fresh, resolveVerifyCommands(env.projectDir).commands, { deadline, ignore: resolveIgnore(env.projectDir) }) : undefined;
+	const { verifiedKey: _, ...rest } = state;
 	return key === undefined ? rest : { ...rest, verifiedKey: key };
 }
 
@@ -669,6 +693,7 @@ function settleLaunch(env: HookEnv, sessionId: string, state: SessionState, ende
 		const { commands } = resolveVerifyCommands(env.projectDir);
 		const passed = run.ok && run.startedAt !== undefined && run.startedAt >= launch && run.startedAt >= state.editedAt && commands.length > 0;
 		if (passed && state.unverified) return settled(withKey(env, state, credited(state, commands, run.commands), fresh, keyDeadline));
+		if (passed && commands.every((c) => run.commands.includes(c))) return settled(keyed(env, state, fresh, keyDeadline));
 		// The launched run failed: its commands don't stand green any more.
 		const failedOwn = !run.ok && run.startedAt !== undefined && run.startedAt >= launch && state.unverified;
 		return settled(failedOwn ? withoutGreen(state, commands, run.commands) : state);
@@ -1110,10 +1135,10 @@ function userPromptSubmit(input: HookInput, env: HookEnv): HookResult {
 	}
 	// Only the user types a prompt: the command as Claude Code runs it (first thing in the prompt, no arguments) waives.
 	if (!WAIVE_COMMAND.test(input.prompt ?? "")) return {};
-	const result = waiveReview(env.projectDir, { promptId: input.prompt_id || sessionId || "none", run: "user-waiver" }, env.reviewsRoot);
-	const done = result.waived.map((w) => `${w.sha.slice(0, 7)}${w.dir === env.projectDir ? "" : ` in ${relative(env.projectDir, w.dir)}`}`);
+	const result = waiveReview(env.projectDir, { promptId: input.prompt_id || sessionId || "none", run: "user-waiver" }, env.reviewsRoot, input.cwd || env.projectDir);
+	const done = result.waived.map((w) => `${w.sha.slice(0, 7)}${w.branch ? ` (${w.branch})` : ""}${relative(env.projectDir, w.dir) === "" ? "" : ` in ${relative(env.projectDir, w.dir)}`}`);
 	const additionalContext = [
-		done.length > 0 ? `eng-kit review gate: Waived by the user for ${done.join(", ")}. It lands that exact commit only; any later change needs a review or another waiver.` : undefined,
+		done.length > 0 ? `eng-kit review gate: Waived by the user for ${done.join(", ")}. Landing that exact commit asks the user to confirm; any later change needs a review or another waiver.` : undefined,
 		result.problems.length > 0 ? `eng-kit review gate: ${result.problems.join("; ")}.` : undefined,
 	].filter(Boolean).join("\n");
 	return { output: { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext } } };
