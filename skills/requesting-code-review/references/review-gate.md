@@ -16,3 +16,15 @@ The guard denies opening a PR/MR, merging into the base branch, pushing to it, a
 - **Before the reviewer starts:** the guard refuses a kit reviewer while edits are unverified (run the checks first), and asks the user before a third round on a branch with two rounds since its last `Yes` (each reviewed commit counts once per prompt; parallel reviewers are one round).
 - Only the user can waive the gate: for one commit by typing `/eng-kit:waive-review` (`/waive-review` in a project install), which records `Waived` for HEAD; landing that exact commit then asks the user, so a waiver from anywhere else can't land code unseen (the guard also refuses starting `claude` or `pi` with it). Or entirely with `"reviewGate": false` in `.claude/guard.json`, whose edits the guard asks about. A self-review in a separate pass does not satisfy the gate.
 - Separate from this gate, the PR feedback gate (Stop) sends you back once per new set of unanswered review items on a GitHub PR this prompt pushed to, opened or answered on; `node <kit root>/scripts/pr-state.ts` prints them.
+
+## Gate modes
+
+`checks` and `review` in guard.json (pi: in a trusted project only) choose where the checks and the review run. Both default to `local`, the rules above.
+
+| Mode | A PR and pushes to it | Landing on the base | The review |
+|---|---|---|---|
+| `checks: local`, `review: local` | need the `Yes` | needs the `Yes` | before the PR |
+| `checks: ci`, `review: local` | need the fast checks (verify.json `fast`) passed on the commit sent, no `Yes` | needs the `Yes` | after CI: the watcher reports `review-due` once every check passed on a head without a `Yes`; review that head, and its `ready` follows the `Yes` |
+| `review: server` | no `Yes` | needs the `Yes` | the server's: the watcher's `ready` waits for a review of the head by someone other than the PR author, or a passing `reviewCheck`; without one it ends `blocked` with `no-review` |
+
+Under `checks: ci` the reviewer starts once the fast checks passed on the current edits; CI runs the rest. Under either mode a watcher must follow the PR (git-workflow, "After a push").
