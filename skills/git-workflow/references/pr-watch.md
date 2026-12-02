@@ -9,7 +9,7 @@ node "<kit root>/scripts/pr-watch.ts"                      # the current branch'
 node "<kit root>/scripts/pr-watch.ts" --pr 48 --ack <ack>  # after handling an event
 ```
 
-Run it with the shell's background mode and end the turn; the process's exit wakes you. Never `sleep`, poll with `gh`, or watch the process yourself. `--ack` takes the handled event's `ack` field as it is: it holds every id handled so far, so old evidence doesn't come back. Other flags: `--repo <dir>` (in a folder of repositories: the repository whose PR it is), `--branch`, `--timeout <s>` (default 3600), `--interval <s>` (30), `--quiet <s>` (120).
+Under the gate modes, add the session's `--checks`, `--review` and `--review-check` (from the session folder's `.claude/guard.json`, as the Stop hook names them) on every launch and relaunch: a watcher without them waits by the repository's own modes and doesn't count. Run it with the shell's background mode and end the turn; the process's exit wakes you. Never `sleep`, poll with `gh`, or watch the process yourself. `--ack` takes the handled event's `ack` field as it is: it holds every id handled so far, so old evidence doesn't come back. Other flags: `--repo <dir>` (in a folder of repositories: the repository whose PR it is), `--branch`, `--timeout <s>` (default 3600), `--interval <s>` (30), `--quiet <s>` (120).
 
 ## The event
 
@@ -20,8 +20,13 @@ Run it with the shell's background mode and end the turn; the process's exit wak
 | `checks_failed` | systematic-debugging on the failed checks; at most two fix attempts per check, then stop and ask. Commit, push, relaunch with `--ack`. Never re-run a red check hoping it passes. A reason `failed beyond the N checks read` names no check: find it with `gh pr checks <pr>`. |
 | `feedback` | receiving-code-review on every item in `open[]`: fix it, or reply with the reason in its thread. Relaunch with `--ack` only when every item is fixed or replied. |
 | `conflict` | Stop and ask: a rebase rewrites pushed history, which is the user's choice. |
-| `ready` | If you pushed since the last review, run requesting-code-review on the head first. Then report: checks passed, nothing open. |
+| `review-due` | Under `checks: ci` with a local review: every check passed, but the head has no kit `Yes`. Run requesting-code-review on that head (fixes and rounds as it says), then relaunch with `--ack`; `ready` follows once the head has its `Yes`. |
+| `ready` | If you pushed since the last review, run requesting-code-review on the head first (under `review: server`, the server's review of the head counts instead). Then report: checks passed, nothing open. |
 | `merged` / `closed` | Report it. |
-| `blocked` | Report `reason`. `feedback-unanswered`: acked items are still open; answer the ones without a fix or reply, then relaunch. If only changes-requested items remain, report the PR as not ready instead. `no-checks`: the head has no checks after the quiet period; say so, it is no result. `partial`: not all feedback was read. `timeout`, `transient`, `gh …`: an operational stop; relaunch only if the user wants. |
+| `blocked` | Report `reason`. `feedback-unanswered`: acked items are still open; answer the ones without a fix or reply, then relaunch. If only changes-requested items remain, report the PR as not ready instead. `no-checks`: the head has no checks after the quiet period; say so, it is no result. `no-review` (under `review: server`): the checks settled, but the head got no review by a repository member, collaborator or bot other than the PR author and your `gh` login (nor a passing `reviewCheck`) in time; report the PR as waiting for its review. `partial`: not all feedback was read. `timeout`, `transient`, `gh …`: an operational stop; relaunch only if the user wants. |
 
 A `changes requested` item stays open until its reviewer reviews again: report the PR as not ready rather than waiting on it. Never merge.
+
+## Gate modes
+
+Under `checks: ci` or `review: server` in guard.json (pi: a trusted project's `.pi/guard.json`), following the PR is part of the work, not an offer. A prompt that pushed to a PR branch or opened a PR ends only once a watcher follows that PR's head, or one has reported `merged`, `closed`, `ready` or `blocked` for it; otherwise the kit sends you back once. The watcher records its state per PR for this, so relaunch it after each event you handle. On GitLab, run `glab ci status --live` in the repository after each push instead.

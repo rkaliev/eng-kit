@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { ciCoverage } from "./ci.ts";
+import { ciCoverage, prTriggered } from "./ci.ts";
+import { fastCandidates } from "./modes.ts";
 import { readProjectJson } from "./config.ts";
 import { DEFAULT_IGNORE, manifestCommands, resolveVerifyCommands } from "./commands.ts";
 
@@ -48,28 +49,32 @@ export function planInit(cwd: string, options: InitOptions = {}): InitItem[] {
 	const has = (rel: string) => existsSync(join(cwd, rel));
 	const items: InitItem[] = [];
 
-	if (has(".claude/verify.json")) items.push({ target: ".claude/verify.json", status: "exists", why: "verification commands" });
+	// CI that runs on pull requests makes the CI mode worth proposing (lib/modes.ts); kit-init never sets review: server.
+	const pr = prTriggered(cwd);
+	if (has(".claude/verify.json")) items.push(existingVerify(cwd, ".claude/verify.json", pr));
 	else {
 		const commands = detectVerifyCommands(cwd);
+		const fast = pr.length > 0 ? fastList(commands) : [];
 		items.push({
 			target: ".claude/verify.json",
 			status: "create",
-			content: json({ commands, timeoutSec: 600, ignore: DEFAULT_IGNORE }),
+			content: json({ commands, ...(fast.length > 0 ? { fast } : {}), timeoutSec: 600, ignore: DEFAULT_IGNORE }),
 			why:
-				commands.length > 0
+				(commands.length > 0
 					? `verification commands: ${commands.join(", ")}`
-					: "no test/typecheck/build commands detected; fill in the commands before relying on the verify gate",
+					: "no test/typecheck/build commands detected; fill in the commands before relying on the verify gate") +
+				(fast.length > 0 ? `; the fast checks a push needs under "checks": "ci": ${fast.join(", ")}` : ""),
 		});
 	}
 
 	items.push(
 		has(".claude/guard.json")
-			? { target: ".claude/guard.json", status: "exists", why: "project guard rules" }
+			? existingGuard(cwd, ".claude/guard.json", pr)
 			: {
 					target: ".claude/guard.json",
 					status: "create",
-					content: json({ block: [], confirm: [], allow: [], protectedPaths: [] }),
-					why: "empty project guard rules to extend (the built-in rules always apply)",
+					content: json({ block: [], confirm: [], allow: [], protectedPaths: [], ...(pr.length > 0 ? { checks: "ci" } : {}) }),
+					why: `empty project guard rules to extend (the built-in rules always apply)${pr.length > 0 ? `; "checks": "ci" because ${runsOnPrs(pr)}: a push needs only the fast checks, and CI runs the rest. ${SERVER_REVIEW}` : ""}`,
 				},
 	);
 
@@ -142,6 +147,43 @@ function withoutKitHooks(settings: Record<string, unknown>): Record<string, unkn
 		if (!Array.isArray(kept) || kept.length > 0) hooks[event] = kept;
 	}
 	return { ...settings, hooks };
+}
+
+/** How to turn the server review on; kit-init never sets it, since only the user knows a required review exists. */
+const SERVER_REVIEW = 'With a required server review (a reviewer bot or a review check), add "review": "server" (and "reviewCheck": "<check name>") yourself.';
+
+/** The fast checks to propose: the linters, type checkers and formatters among `commands`, when they are some of them. */
+function fastList(commands: string[]): string[] {
+	const fast = fastCandidates(commands);
+	return fast.length < commands.length ? fast : [];
+}
+
+const runsOnPrs = (pr: string[]) => `${pr.join(", ")} run${pr.length === 1 ? "s" : ""} on pull requests`;
+
+/** An existing file as JSON, or `undefined` when it isn't an object. */
+function readObject(file: string): Record<string, unknown> | undefined {
+	try {
+		const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
+		return isObject(parsed) ? parsed : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** An existing guard.json is left as it is; without a `checks` key while CI runs on pull requests, it names the key to add. */
+function existingGuard(cwd: string, target: string, pr: string[]): InitItem {
+	const config = readObject(join(cwd, target));
+	if (pr.length === 0 || !config || "checks" in config) return { target, status: "exists", why: "project guard rules" };
+	return { target, status: "exists", why: `project guard rules; ${runsOnPrs(pr)}: add "checks": "ci" to it so a push needs only the fast checks and CI runs the rest. ${SERVER_REVIEW}` };
+}
+
+/** An existing verify.json is left as it is; without `fast` while CI runs on pull requests, it names the list to add. */
+function existingVerify(cwd: string, target: string, pr: string[]): InitItem {
+	const config = readObject(join(cwd, target));
+	const commands = Array.isArray(config?.commands) ? config.commands.filter((c): c is string => typeof c === "string") : [];
+	const fast = pr.length > 0 && config && !("fast" in config) ? fastList(commands) : [];
+	if (fast.length === 0) return { target, status: "exists", why: "verification commands" };
+	return { target, status: "exists", why: `verification commands; for "checks": "ci", add "fast": ${JSON.stringify(fast)} to it` };
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {

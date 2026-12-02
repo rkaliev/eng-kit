@@ -57,6 +57,16 @@ export interface SessionState {
 	prFeedbackNoted?: string;
 	/** The content key (lib/worktree.ts `contentKey`) of the tree the state last turned verified on; edits back to it are verified. */
 	verifiedKey?: string;
+	/** The content key, with the fast commands, of the tree a passing run of every fast command checked (`checks: "ci"`). */
+	fastKey?: string;
+	/** A push under `checks: "ci"` was told that no verification commands are configured. */
+	fastNoticed?: boolean;
+	/** The PR heads this session was already sent back to watch (`checks: "ci"` / `review: "server"`). */
+	prWatchAsked?: string;
+	/** The repositories (top folders) whose pipeline this prompt watched with `glab ci status --live` after its last push there. */
+	mrWatched?: string[];
+	/** The gate-mode config problems (guard.json modes, verify.json `fast`) the user was last told about. */
+	configNoted?: string;
 }
 
 /** What the verify script records about its own run, so a piped call still proves the result. */
@@ -125,6 +135,11 @@ export function loadState(dir: string, sessionId: string): SessionState {
 			prFeedbackSent: typeof raw.prFeedbackSent === "string" ? raw.prFeedbackSent : undefined,
 			prFeedbackNoted: typeof raw.prFeedbackNoted === "string" ? raw.prFeedbackNoted : undefined,
 			verifiedKey: typeof raw.verifiedKey === "string" ? raw.verifiedKey : undefined,
+			fastKey: typeof raw.fastKey === "string" ? raw.fastKey : undefined,
+			fastNoticed: raw.fastNoticed === true ? true : undefined,
+			prWatchAsked: typeof raw.prWatchAsked === "string" ? raw.prWatchAsked : undefined,
+			configNoted: typeof raw.configNoted === "string" ? raw.configNoted : undefined,
+			mrWatched: Array.isArray(raw.mrWatched) ? raw.mrWatched.filter((d): d is string => typeof d === "string") : undefined,
 		};
 	} catch {
 		return { ...EMPTY, green: [], edited: [], slowParts: [], pending: {} };

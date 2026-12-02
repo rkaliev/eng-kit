@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
-import { commandMatches, commandsUnder, DEFAULT_IGNORE, isIgnored, owedCommands, parseAgentsCommands, resolveIgnore, resolveVerifyCommands, resolveVerifyPaths } from "../lib/commands.ts";
+import { commandMatches, commandsUnder, DEFAULT_IGNORE, isIgnored, owedCommands, parseAgentsCommands, resolveFastCommands, resolveIgnore, resolveVerifyCommands, resolveVerifyPaths } from "../lib/commands.ts";
 
 /** Temp folders the `paths` tests make, removed when the file's tests end. */
 const made: string[] = [];
@@ -253,4 +253,18 @@ test("resolveVerifyPaths: glob syntax paths doesn't support, and a bare folder n
 	mkdirSync(join(dir, ".claude"));
 	writeFileSync(join(dir, ".claude", "verify.json"), JSON.stringify({ commands, paths: { "npm test": ["routes/posts.$slug.tsx", "Makefile"] } }));
 	assert.deepEqual(resolveVerifyPaths(dir, commands).problems, [], "a literal file name is fine, $ included");
+});
+
+test("resolveFastCommands: verify.json's fast list, else every command", () => {
+	const dir = mkdtempSync(join(tmpdir(), "fast-"));
+	mkdirSync(join(dir, ".claude"));
+	const commands = ["npm test", "npm run lint"];
+	assert.deepEqual(resolveFastCommands(dir, commands), { fast: commands, problems: [] }, "no verify.json");
+	writeFileSync(join(dir, ".claude", "verify.json"), JSON.stringify({ commands, fast: ["npm run lint"] }));
+	assert.deepEqual(resolveFastCommands(dir, commands), { fast: ["npm run lint"], problems: [] });
+	writeFileSync(join(dir, ".claude", "verify.json"), JSON.stringify({ commands, fast: ["npm run x"] }));
+	const unknown = resolveFastCommands(dir, commands);
+	assert.deepEqual(unknown.fast, commands);
+	assert.match(unknown.problems.join(" "), /npm run x/);
+	rmSync(dir, { recursive: true, force: true });
 });

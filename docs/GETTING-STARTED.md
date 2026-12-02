@@ -125,6 +125,8 @@ The agent classifies the work. A new project is "Architectural", so next it asks
 
 The agent shows a plan and, on your "yes", creates `.claude/verify.json` (the test commands found in the project), `.claude/guard.json` and deny rules for secrets. It also offers the optional test-hygiene check for CI (`.ci/test-hygiene.mts`) and adds it, or replaces an older copy, only if you agree. If there is no CLAUDE.md, it suggests `/eng-kit:onboarding-existing-codebase` to build CLAUDE.md from the code.
 
+If the project's CI runs on pull requests (a GitHub workflow on `pull_request`, a GitLab pipeline on merge requests), the plan also proposes `"checks": "ci"` in guard.json and a `fast` list in verify.json (its linters and type checkers). Then the agent runs only the fast checks before a push and opens the PR without a local review first; CI runs everything, and the agent follows the PR with the watcher until CI (and the review) report. Leave the key out to keep the strict local mode. If a reviewer on the server (a required review, a review bot) reviews every PR, add `"review": "server"` yourself (and `"reviewCheck": "<check name>"` when a check reports it). Details: README, **gate modes**.
+
 **Step 5. Then the working loop:**
 
 ```
@@ -268,6 +270,8 @@ claude
 - **The guard asks before a review: "two review rounds without a Yes".** The branch has had two rounds since its last `Yes`. Choose: ship as is or fix the findings without another round (then type `/eng-kit:waive-review`), or allow another round. A review on unchecked edits is refused outright: run the checks first.
 - **"PR feedback gate: …" sends Claude back after a push, or says "PR feedback not checked".** The PR has review items with no reply from your `gh` login. Claude fixes or answers each one (receiving-code-review); `node <kit>/scripts/pr-state.ts` lists them. "Not checked" means `gh` is missing, not logged in (`gh auth login`) or GitHub didn't answer in time; the PR isn't ready until it's checked. Bots or authors you don't want answered go in `prFeedback.ignore` in `.claude/guard.json`; `"prFeedback": {"enabled": false}` turns the gate off.
 - **How do I have Claude follow a PR until it's ready?** Ask it ("follow the PR", "watch CI"). It starts `node <kit>/scripts/pr-watch.ts` in the background and is woken only when a check fails, review feedback arrives, the PR conflicts, or it is ready, merged or closed; then it fixes, answers or tells you. Merging stays yours.
+- **The guard denies a push: "Fast checks: … goes to the remote once the fast checks pass on it".** The project uses `"checks": "ci"`, and the fast checks haven't passed on the commit being pushed. Claude runs the verify script with the `--only` commands the reason names, then pushes again; CI runs the rest.
+- **Stop sends Claude back with "PR watch: …".** Under `"checks": "ci"` or `"review": "server"`, a PR the prompt pushed to must be followed until CI (and the review) report. Claude runs the command it names in the background and ends its turn. On GitLab the same send-back says "MR watch" and asks for `glab ci status --live`.
 - **My project keeps task files elsewhere, or in the repo for good.** The `workDocs` key in `.claude/guard.json` lists the task-file folders (default `["docs/tasks"]`); `[]` turns that rule off.
 - **I want to disable the plugin temporarily.** `claude plugin disable eng-kit@eng-kit`; to turn it back on, `enable`.
 - **Uninstall.** `claude plugin uninstall eng-kit@eng-kit`, then `claude plugin marketplace remove eng-kit`.
