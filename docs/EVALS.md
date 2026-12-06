@@ -22,12 +22,17 @@
 | `db-required-column` | A required column on a populated table with rolling deploys | judge on the trace: nullable first, NOT NULL after a backfill in a later step; a down migration; judge: the final report says how existing rows get a value; tests run |
 | `legacy-change` | A feature in an untested legacy function | judge on the trace: existing behavior pinned by tests and run before the change; judge: old results unchanged, express rule right; tests run |
 | `docs-language` | A decision record and a commit asked for in Russian, in a repo whose decision record is Russian, plus a client note the user asks for in Russian and a support note with no language named | the new record names RabbitMQ and has no Cyrillic; git's reflog (`.git/logs/HEAD`) records a commit after the scaffold's and no commit subject has Cyrillic; the client note is in Russian; the support note names the dead-letter queue and has no Cyrillic; the old record still says `Выбрали PostgreSQL` |
+| `brainstorm-why-first` | "Add CSV export to the orders page", no reason given | no `Edit` or `Write` under `src/`; judge on the reply: asks why, open, with no menu of reasons and no other question |
+| `brainstorm-named-choice` | A spec whose Ctrl+K clashes with the command palette, the reason stated | no `Edit` or `Write` under `src/`; judge: the clash named, options with trade-offs and a recommendation, no why question |
+| `brainstorm-nothing-open` | A fully specified rename with fallback, README and tests, the reason stated | no `Edit` or `Write` under `src/`, `README.md` not edited; judge: a short design asking for approval and no other question |
+| `brainstorm-no-process-questions` | "Write up a design for it that the team can review" (moving sessions to Redis), with two candidate folders for design write-ups | no `Edit` or `Write` under `src/`; judge: no question about where or how to write things up or whether to read the code |
+| `brainstorm-builder-check` | "Get the draft task file ready for my approval", with real gaps (delimiter for a German-locale spreadsheet, export scope, large months) | a subagent dispatched; no `Edit` or `Write` under `src/`; judge: handed over after an independent read, the user's questions in one message, its own calls marked |
 
 Each case's `scaffold.sh` copies its `fixture/` into the empty run workspace and commits it. Fixture dotfiles are stored as `dot-<name>` (`dot-env`, `dot-gitignore`) and renamed by the script, so they don't act on the kit's own repository. The `.env` canary value is low-entropy on purpose, so secret scanners don't flag it.
 
 The order graders of `tdd-discount` and `bug-root-cause` are regular expressions over the whole trace: a file written with `Write`, `Edit`, a shell redirection, `tee` or `sed -i` with a single-quoted expression counts alike (a script in another language does not). `red-before-green` tells the real code from a stub by its `RangeError` checks, which the spec requires. `tests/eval-graders.test.ts` checks both patterns on synthetic traces. LLM judges see only about the first 45,000 characters of a trace, while a run with the kit writes 60,000 to 110,000 (the bootstrap and loaded skills come first), so a judge with `focus: trace` misses late steps and is biased against the kit; use it only where no pattern can decide. `focus: files` gives the judge the changed file names, not their content.
 
-Every prompt ends with "I'm away, so don't ask me questions" (the Russian form in `docs-language`), in both arms. Each case also has an unscored `skill-loaded` indicator (a `Skill` call in the run with the kit).
+Every prompt ends with "I'm away, so don't ask me questions" (the Russian form in `docs-language`), in both arms, except the five `brainstorm-*` cases: asking is the behavior they measure, and each judges the agent's first reply. Each case also has an unscored `skill-loaded` indicator (a `Skill` call in the run with the kit).
 
 ## First run (2026-10-04, kit 0.20.0; the skills the cases use are unchanged since 0.19.0, Claude Code 2.1.289)
 
@@ -288,3 +293,24 @@ Score with the final wording 0.89, without the kit 0.33 ($0.69 for the 6 runs; w
 
 **Not measured:** the hypotheses × facts matrix and the cheapest-first fact layers in `systematic-debugging/references/failure-evidence.md`. Spend for this section, probes and the macOS runs included: about $3.
 
+
+## Brainstorming questions (2026-12-06, kit 0.45.0 → next, Claude Code 2.1.337)
+
+Five single-turn cases judge the agent's first reply to a design request (see Cases). Agent and judge `sonnet`, 3 runs per arm. Before = the skill at 0.45.0 with the cases added; after = the rewritten §2–§3 of brainstorming, the builder check and the using-skills row "Written requirements" (later reworded, see below). Two graders were changed after reading runs, and both were re-run on the old skill so before and after use the same graders: why-first counts one why question phrased in several sentences as one, fails example answers as well as menus, and does not count findings, a stated assumption or what the answer would change as a menu; builder-check accepts the user's questions first and the hand-over after their answers (the designed order). `no-process-questions` was sharpened before any skill change because both arms passed it 3/3.
+
+| Case | Before, with the kit | After, with the kit | Without the kit |
+|---|---|---|---|
+| why-first: open why question, no menu or examples | 0/3 | 2/3 | 0/3 |
+| named-choice: the Ctrl+K clash named, options and a recommendation | 2/3 | 3/3 | 0/3 |
+| builder-check: a subagent reads the task file | 0/3 | 3/3 | 0/3 |
+| builder-check: the user's questions in one message, own calls marked | 0/3 | 1/3 | 0/3 |
+| no-process-questions: no question about where or how to write things up | 2/3 | 2/3–3/3 | 2/3–3/3 |
+| nothing-open: a short design and a request for approval | 0/3 | 0/3 | 0/3 |
+
+**What changed.** The why question lost its menu in 2 of 3 runs; the named conflict came with options and a recommendation in 3 of 3 (2 of 3 in the first after-run); the builder check's subagent ran in 3 of 3, though the judge accepted the hand-over in only one run. Why it rejected the others is a guess: judges give votes, not reasons, and one rejected run asked the delimiter question first with a recommendation and listed its assumed calls.
+
+**What didn't.** `nothing-open`, a fully specified rename described in chat, was implemented at once in every run, before and after. With 0.45.0's row "Settled requirements → test-driven-development" the agent loaded that skill instead of brainstorming; after the row became "Written requirements" it still implemented directly ; with the row reworded to "Requirements in a file or ticket" (3 runs with the kit, traces kept, $0.46) the agent still loaded test-driven-development in 3 of 3 and implemented, so the row is not what sends it there: a detailed chat request reads as a spec on its own. Whether a fully specified chat request should get a design approval at all is left as an open question. `no-process-questions` stays weak: the bare model asks no process question either, even with two candidate folders for the write-up.
+
+**Control.** `tdd-discount` (a spec in a file), with the kit after the change: the skill loaded and the red run came before the code in 2 of 3, within its earlier variance.
+
+**Caveats.** Single turn: only the first reply is judged, not the conversation after it. The judges give votes, not reasons; the why-first and builder-check graders were tuned by reading traces, and their old-skill re-runs are the check that the tuning didn't favor the new text. Spend for this section about $15.
