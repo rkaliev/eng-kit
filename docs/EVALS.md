@@ -293,3 +293,24 @@ Score with the final wording 0.89, without the kit 0.33 ($0.69 for the 6 runs; w
 
 **Not measured:** the hypotheses × facts matrix and the cheapest-first fact layers in `systematic-debugging/references/failure-evidence.md`. Spend for this section, probes and the macOS runs included: about $3.
 
+
+## Brainstorming questions (2026-12-06, kit 0.45.0 → next, Claude Code 2.1.337)
+
+Five single-turn cases judge the agent's first reply to a design request (see Cases). Agent and judge `sonnet`, 3 runs per arm. Before = the skill at 0.45.0 with the cases added; after = the rewritten §2–§3 of brainstorming, the builder check and the using-skills row "Written requirements". Two graders were fixed after reading the first runs (why-first counted one why question in three sentences as three; builder-check required the hand-over before the user's answers, against the designed order), and both were re-run on the old skill so before and after use the same graders.
+
+| Case | Before, with the kit | After, with the kit | Without the kit |
+|---|---|---|---|
+| why-first: open why question, no menu or examples | 0/3 | 2/3 | 0/3 |
+| named-choice: the Ctrl+K clash named, options and a recommendation | 2/3 | 3/3 | 0/3 |
+| builder-check: a subagent reads the task file | 0/3 | 3/3 | 0/3 |
+| builder-check: the user's questions in one message, own calls marked | 0/3 | 1/3 | 0/3 |
+| no-process-questions: no question about where or how to write things up | 2/3 | 2/3–3/3 | 2/3–3/3 |
+| nothing-open: a short design and a request for approval | 0/3 | 0/3 | 0/3 |
+
+**What changed.** The why question lost its menu in most runs; a named conflict now always comes with options and a recommendation; the builder check runs every time on the Architectural path, though the judge accepted the hand-over in only one run (the others asked the user's questions in one message but spread their own calls or left the delimiter question open).
+
+**What didn't.** `nothing-open`, a fully specified rename described in chat, was implemented at once in every run, before and after. With 0.45.0's row "Settled requirements → test-driven-development" the agent loaded that skill instead of brainstorming; after the row became "Written requirements" it still implemented directly. Whether a fully specified chat request should get a design approval at all is left as an open question. `no-process-questions` stays weak: the bare model asks no process question either, even with two candidate folders for the write-up.
+
+**Control.** `tdd-discount` (a spec in a file), with the kit after the change: the skill loaded and the red run came before the code in 2 of 3, within its earlier variance.
+
+**Caveats.** Single turn: only the first reply is judged, not the conversation after it. The judges give votes, not reasons; the why-first and builder-check graders were tuned by reading traces, and their old-skill re-runs are the check that the tuning didn't favor the new text. Spend for this section about $15.
