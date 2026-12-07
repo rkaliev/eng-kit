@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.46.0
 
 - **choosing-a-stack:** a stack choice the user hands over is the agent's call, stated as such.
 - **brainstorming asks fewer, better questions.** It asks only what changes the result and isn't answered by the request or the repo, and states the rest as calls you can correct; process calls (where files go, documents) are its own. When the request doesn't say why, that comes first, as an open question with no options or examples; a choice it can name comes with options, trade-offs and a recommendation. On the Bounded path, when nothing is open, it is told to make the short design its first reply; for a fully specified request made in chat the agent still often implements at once (known gap).
